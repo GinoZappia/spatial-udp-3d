@@ -1,0 +1,55 @@
+{
+  "expo": {
+    "name": "Gino Zappia Security Solutions Spatial UDP 3D",
+    "slug": "spatial-udp-tracker",
+    "version": "1.0.0",
+    "orientation": "portrait",
+    "icon": "./assets/icon.png",
+    "userInterfaceStyle": "dark",
+    "ios": {
+      "supportsTablet": true,
+      "infoPlist": {
+        "NSLocationWhenInUseUsageDescription": "Spatial UDP Tracker uses GPS and barometer altitude to map your live 3D position inside building environments.",
+        "NSLocalNetworkUsageDescription": "Spatial UDP Tracker connects to local UDP/WebSocket telemetry bridges and Unreal Engine receivers."
+      }
+    },
+    "android": {
+      "package": "com.spatialtracker.udp3d",
+      "adaptiveIcon": {
+        "backgroundColor": "#0B1120",
+        "foregroundImage": "./assets/android-icon-foreground.png",
+        "backgroundImage": "./assets/android-icon-background.png",
+        "monochromeImage": "./assets/android-icon-monochrome.png"
+      },
+      "predictiveBackGestureEnabled": false,
+      "permissions": [
+        "ACCESS_COARSE_LOCATION",
+        "ACCESS_FINE_LOCATION",
+        "INTERNET",
+        "ACCESS_NETWORK_STATE",
+        "CHANGE_WIFI_MULTICAST_STATE"
+      ]
+    },
+    "plugins": [
+      [
+        "expo-location",
+        {
+          "locationWhenInUsePermission": "Allow Spatial UDP Tracker to read GPS coordinates for 3D tracking and UDP beacon streaming."
+        }
+      ],
+      [
+        "expo-image-picker",
+        {
+          "photosPermission": "Allow Spatial UDP Tracker to select photos and videos to attach to your GPS profile.",
+          "cameraPermission": "Allow Spatial UDP Tracker to capture field photos and videos for your GPS profile.",
+          "microphonePermission": "Allow Spatial UDP Tracker to record audio with field videos for your GPS profile."
+        }
+      ],
+      "expo-video"
+    ],
+    "web": {
+      "bundler": "metro",
+      "favicon": "./assets/favicon.png"
+    }
+  }
+}
