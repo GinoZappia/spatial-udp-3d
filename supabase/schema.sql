@@ -212,3 +212,86 @@ create policy "Owners can delete their own profile media files"
     bucket_id = 'profile-media'
     and (storage.foldername(name))[1] = (select auth.uid())::text
   );
+
+-- ============================================================================
+-- Hospital Room Check-In, Visitor Passcode Auth & 5V Dry Contact Relay Control
+-- (4 Floors x 30 Rooms: 101-130, 201-230, 301-330, 401-430)
+-- ============================================================================
+
+create table if not exists public.hospital_rooms (
+  room_number text primary key,
+  floor smallint not null check (floor between 1 and 4),
+  verification_code text not null,
+  occupied boolean not null default false,
+  patient_label text not null default '',
+  passcode text check (passcode is null or passcode ~ '^[0-9]{6}$'),
+  checked_in_at timestamptz,
+  last_unlock_at timestamptz,
+  unlock_count integer not null default 0,
+  updated_at timestamptz not null default now()
+);
+
+create index if not exists idx_hospital_rooms_floor_occupied
+  on public.hospital_rooms (floor, occupied);
+
+create table if not exists public.hospital_access_events (
+  id uuid primary key default gen_random_uuid(),
+  event_type text not null check (
+    event_type in (
+      'check_in',
+      'passcode_updated',
+      'door_unlock',
+      'access_denied',
+      'discharged',
+      'code_rotated',
+      'manual_relay'
+    )
+  ),
+  room_number text not null,
+  floor smallint not null default 1,
+  actor_label text not null default '',
+  door_id text not null default 'WAITING-ROOM-1',
+  detail text not null default '',
+  relay_triggered boolean not null default false,
+  created_at timestamptz not null default now()
+);
+
+create index if not exists idx_hospital_access_events_created
+  on public.hospital_access_events (created_at desc);
+
+create index if not exists idx_hospital_access_events_room
+  on public.hospital_access_events (room_number, created_at desc);
+
+create table if not exists public.hospital_relay_commands (
+  id uuid primary key default gen_random_uuid(),
+  door_id text not null default 'WAITING-ROOM-1',
+  room_number text not null,
+  action text not null default 'PULSE_5V_DRY_CONTACT',
+  duration_ms integer not null default 3000 check (duration_ms between 500 and 15000),
+  status text not null default 'queued' check (status in ('queued', 'executed', 'failed')),
+  requested_by text not null default '',
+  created_at timestamptz not null default now(),
+  executed_at timestamptz
+);
+
+create index if not exists idx_hospital_relay_commands_pending
+  on public.hospital_relay_commands (door_id, created_at desc)
+  where status = 'queued';
+
+alter table public.hospital_rooms enable row level security;
+alter table public.hospital_access_events enable row level security;
+alter table public.hospital_relay_commands enable row level security;
+
+-- Prototype / kiosk policies (tighten with hospital staff auth & RPCs before production PHI use)
+create policy "Allow kiosk read/write hospital_rooms" on public.hospital_rooms
+  for all to anon, authenticated using (true) with check (true);
+
+create policy "Allow kiosk read/insert hospital_access_events" on public.hospital_access_events
+  for all to anon, authenticated using (true) with check (true);
+
+create policy "Allow kiosk read/write hospital_relay_commands" on public.hospital_relay_commands
+  for all to anon, authenticated using (true) with check (true);
+
+alter publication supabase_realtime add table public.hospital_rooms;
+alter publication supabase_realtime add table public.hospital_access_events;
+alter publication supabase_realtime add table public.hospital_relay_commands;

@@ -20,6 +20,8 @@ import * as FileSystem from 'expo-file-system';
 
 import { type Map3DMode, type Map3DStatus, Scene3D } from './src/components/Scene3D';
 import { ProfileMediaModal } from './src/components/ProfileMediaModal';
+import { HospitalAccessApp } from './src/components/HospitalAccessApp';
+import { parseInitialHospitalLink } from './src/lib/hospitalAccess';
 import {
   DEFAULT_ORIGIN,
   GeoOrigin,
@@ -40,6 +42,7 @@ import {
 } from './src/lib/supabase';
 import { stitch } from './src/theme/stitchTokens';
 
+type AppProgram = 'udp' | 'hospital';
 type Tab = 'view3d' | 'udp' | 'cloud';
 
 interface SavedSiteRow {
@@ -54,6 +57,13 @@ const EARTH_RADIUS_M = 6378137;
 const GOOGLE_KEY_STORAGE = '@spatial_google_maps_api_key';
 
 function MainApp() {
+  const initialHospitalLink = useMemo(() => parseInitialHospitalLink(), []);
+  const [program, setProgram] = useState<AppProgram>(
+    initialHospitalLink.isStandaloneLink ? 'hospital' : 'udp'
+  );
+  const [hospitalStandalone, setHospitalStandalone] = useState<boolean>(
+    initialHospitalLink.isStandaloneLink
+  );
   const [tab, setTab] = useState<Tab>('view3d');
   const [origin, setOrigin] = useState<GeoOrigin>(DEFAULT_ORIGIN);
   const originAnchoredRef = useRef(false);
@@ -714,10 +724,49 @@ function MainApp() {
     );
   }, [primaryPhoneTarget]);
 
+  if (program === 'hospital' && hospitalStandalone) {
+    return (
+      <SafeAreaView style={styles.safe}>
+        <StatusBar style="light" />
+        <HospitalAccessApp
+          initialLink={initialHospitalLink}
+          standaloneMode
+          onExitStandalone={() => setHospitalStandalone(false)}
+        />
+      </SafeAreaView>
+    );
+  }
+
   return (
     <SafeAreaView style={styles.safe}>
       <StatusBar style="light" />
 
+      {/* Top-Level Program Switcher Bar */}
+      <View style={styles.programSwitcherBar}>
+        <Pressable
+          style={[styles.programTab, program === 'udp' && styles.programTabActive]}
+          onPress={() => setProgram('udp')}
+        >
+          <Text style={[styles.programTabText, program === 'udp' && styles.programTabTextActive]}>
+            🛰️ SPATIAL UDP 3D
+          </Text>
+        </Pressable>
+        <Pressable
+          style={[styles.programTab, program === 'hospital' && styles.programTabActive]}
+          onPress={() => setProgram('hospital')}
+        >
+          <Text
+            style={[styles.programTabText, program === 'hospital' && styles.programTabTextActive]}
+          >
+            🏥 HOSPITAL ROOM ACCESS
+          </Text>
+        </Pressable>
+      </View>
+
+      {program === 'hospital' ? (
+        <HospitalAccessApp initialLink={initialHospitalLink} standaloneMode={false} />
+      ) : (
+        <>
       {/* Top Tactical HUD Bar (Stitch Design System) */}
       <View style={styles.header}>
         <View style={styles.headerLeft}>
@@ -1282,6 +1331,8 @@ function MainApp() {
           );
         })}
       </View>
+        </>
+      )}
     </SafeAreaView>
   );
 }
@@ -1297,6 +1348,39 @@ export default function App() {
 const styles = StyleSheet.create({
   safe: { flex: 1, backgroundColor: stitch.colors.background },
   flex1: { flex: 1 },
+  programSwitcherBar: {
+    flexDirection: 'row',
+    gap: 8,
+    paddingHorizontal: 12,
+    paddingVertical: 8,
+    backgroundColor: stitch.colors.surfaceLowest,
+    borderBottomWidth: 1,
+    borderBottomColor: stitch.colors.outlineVariant,
+  },
+  programTab: {
+    flex: 1,
+    paddingVertical: 9,
+    paddingHorizontal: 10,
+    borderRadius: 10,
+    backgroundColor: stitch.colors.surfaceContainer,
+    borderWidth: 1,
+    borderColor: stitch.colors.outlineVariant,
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  programTabActive: {
+    backgroundColor: stitch.colors.primaryContainer,
+    borderColor: stitch.colors.primaryContainer,
+  },
+  programTabText: {
+    color: stitch.colors.onSurfaceVariant,
+    fontSize: 12,
+    fontWeight: '900',
+    letterSpacing: 0.7,
+  },
+  programTabTextActive: {
+    color: stitch.colors.onPrimaryContainer,
+  },
   header: {
     flexDirection: 'row',
     justifyContent: 'space-between',
