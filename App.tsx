@@ -486,14 +486,29 @@ function MainApp() {
   }, [simEnabled]);
 
   // 3. Connect to Local SensaGram + Unreal Engine UDP Bridge
-  const connectBridge = () => {
+  const connectBridge = (silent = false) => {
     if (wsRef.current) {
       wsRef.current.close();
       wsRef.current = null;
     }
+    const targetUrl = bridgeUrl.trim();
+    const isHttpsWeb =
+      Platform.OS === 'web' &&
+      typeof window !== 'undefined' &&
+      window.location?.protocol === 'https:';
+    if (isHttpsWeb && targetUrl.toLowerCase().startsWith('ws://')) {
+      setBridgeStatus('disconnected');
+      if (!silent) {
+        Alert.alert(
+          'HTTPS Mixed Content Blocked',
+          'Browsers block insecure ws:// bridge connections from an HTTPS page (such as GitHub Pages). Use a wss:// tunnel URL, or run locally at http://localhost:8081 for local LAN ws:// bridges.'
+        );
+      }
+      return;
+    }
     setBridgeStatus('connecting');
     try {
-      const ws = new WebSocket(bridgeUrl.trim());
+      const ws = new WebSocket(targetUrl);
       wsRef.current = ws;
 
       ws.onopen = () => {
@@ -534,7 +549,9 @@ function MainApp() {
       ws.onclose = () => setBridgeStatus('disconnected');
     } catch {
       setBridgeStatus('disconnected');
-      Alert.alert('Bridge Error', 'Could not open WebSocket to ' + bridgeUrl);
+      if (!silent) {
+        Alert.alert('Bridge Error', 'Could not open WebSocket to ' + bridgeUrl);
+      }
     }
   };
 
@@ -546,7 +563,7 @@ function MainApp() {
 
   // Auto-connect to PC bridge on launch (silently falls back if bridge isn't running)
   useEffect(() => {
-    connectBridge();
+    connectBridge(true);
     return () => {
       wsRef.current?.close();
     };
@@ -1027,7 +1044,7 @@ function MainApp() {
 
             <Pressable
               style={styles.primaryBtn}
-              onPress={bridgeStatus === 'connected' ? disconnectBridge : connectBridge}
+              onPress={bridgeStatus === 'connected' ? disconnectBridge : () => connectBridge(false)}
             >
               <Text style={styles.primaryBtnText}>
                 {bridgeStatus === 'connected' ? 'DISCONNECT BRIDGE' : 'CONNECT TO UDP BRIDGE'}

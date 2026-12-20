@@ -1,5 +1,8 @@
 # Gino Zappia Security Solutions — Spatial UDP 3D
 
+> **Live Web App (GitHub Pages):** https://ginozappia.github.io/spatial-udp-3d/
+> *(Note: `http://localhost:8081` only opens when you are running the local Expo dev server on your computer. Use the GitHub Pages link above to open the hosted app directly from GitHub.)*
+
 Live 3D geospatial GPS tracker built with **Expo React Native (Mobile + Desktop Web)**, **Google Maps Platform Photorealistic 3D Tiles** (with free Esri Satellite + OpenStreetMap 3D Buildings fallback), **SensaGram UDP telemetry**, **Unreal Engine 5 UDP streaming**, and **Supabase Realtime + Storage** for clickable GPS profiles with owner-only photo & video galleries.
 
 ## Key Features
