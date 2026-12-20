@@ -25,9 +25,11 @@ import {
   isSupabaseConfigured,
   type ProfileMediaRow,
   supabase,
+  uploadProfileAvatar,
   uploadProfileMediaItem,
   upsertOwnGpsProfile,
 } from '../lib/supabase';
+import { pickProfileAvatarImage } from '../lib/avatarHelper';
 import { stitch } from '../theme/stitchTokens';
 
 interface ProfileMediaModalProps {
@@ -37,10 +39,17 @@ interface ProfileMediaModalProps {
   myTargetId: string;
   anonymousDisabled: boolean;
   isLocked: boolean;
+  isSolo: boolean;
+  avatarUrl?: string | null;
+  localMediaItems?: ProfileMediaRow[];
   onClose: () => void;
   onToggleLock: (targetId: string) => void;
+  onToggleSolo: (targetId: string) => void;
   onCallsignUpdated?: (newCallsign: string) => void;
+  onAvatarUpdated?: (targetId: string, newAvatarUrl: string) => void;
   onMediaCountChanged?: (targetId: string, count: number) => void;
+  onLocalMediaAdded?: (targetId: string, items: ProfileMediaRow[]) => void;
+  onLocalMediaDeleted?: (targetId: string, itemId: string) => void;
   onRetryAuth?: () => Promise<string | null>;
 }
 
@@ -71,10 +80,17 @@ export const ProfileMediaModal: React.FC<ProfileMediaModalProps> = ({
   myTargetId,
   anonymousDisabled,
   isLocked,
+  isSolo,
+  avatarUrl,
+  localMediaItems = [],
   onClose,
   onToggleLock,
+  onToggleSolo,
   onCallsignUpdated,
+  onAvatarUpdated,
   onMediaCountChanged,
+  onLocalMediaAdded,
+  onLocalMediaDeleted,
   onRetryAuth,
 }) => {
   const [profile, setProfile] = useState<GpsProfileRow | null>(null);
@@ -101,9 +117,15 @@ export const ProfileMediaModal: React.FC<ProfileMediaModalProps> = ({
   );
 
   const loadData = useCallback(async () => {
-    if (!target || !isSupabaseConfigured) {
+    if (!target) {
       setProfile(null);
       setMedia([]);
+      return;
+    }
+    if (!isSupabaseConfigured) {
+      setProfile(null);
+      setMedia(localMediaItems);
+      onMediaCountChanged?.(target.id, localMediaItems.length);
       return;
     }
     setLoading(true);
@@ -113,14 +135,21 @@ export const ProfileMediaModal: React.FC<ProfileMediaModalProps> = ({
         fetchProfileMedia(target.id),
       ]);
       setProfile(profRes.data);
-      setMedia(mediaRes.data);
+      const merged =
+        mediaRes.data.length > 0 || localMediaItems.length === 0
+          ? mediaRes.data
+          : localMediaItems;
+      setMedia(merged);
       setBioDraft(profRes.data?.bio ?? '');
       setCallsignDraft(profRes.data?.callsign ?? target.callsign);
-      onMediaCountChanged?.(target.id, mediaRes.data.length);
+      if (profRes.data?.avatar_url) {
+        onAvatarUpdated?.(target.id, profRes.data.avatar_url);
+      }
+      onMediaCountChanged?.(target.id, merged.length);
     } finally {
       setLoading(false);
     }
-  }, [target?.id]);
+  }, [target?.id, localMediaItems]);
 
   useEffect(() => {
     if (!visible || !target) return;
@@ -193,6 +222,40 @@ export const ProfileMediaModal: React.FC<ProfileMediaModalProps> = ({
 
   const uploadAssets = async (assets: ImagePicker.ImagePickerAsset[]) => {
     if (!target || assets.length === 0) return;
+
+    // Local browser/device fallback when Supabase is not configured so uploads work immediately
+    if (!isSupabaseConfigured) {
+      const now = new Date().toISOString();
+      const created: ProfileMediaRow[] = assets.map((asset, idx) => {
+        const isVideo =
+          asset.type === 'video' || (asset.mimeType ?? '').toLowerCase().startsWith('video/');
+        return {
+          id: `local-${Date.now()}-${idx}-${Math.random().toString(36).slice(2, 6)}`,
+          target_id: target.id,
+          owner_user_id: myUserId || 'local-owner',
+          media_type: isVideo ? 'video' : 'photo',
+          storage_path: 'local',
+          public_url: asset.uri,
+          caption: caption.trim(),
+          mime_type: asset.mimeType ?? (isVideo ? 'video/mp4' : 'image/jpeg'),
+          file_size_bytes: asset.fileSize ?? null,
+          captured_lat: target.lat,
+          captured_lon: target.lon,
+          captured_alt: target.alt,
+          captured_floor: target.floor,
+          created_at: now,
+        };
+      });
+      onLocalMediaAdded?.(target.id, created);
+      setMedia((prev) => {
+        const next = [...created, ...prev];
+        onMediaCountChanged?.(target.id, next.length);
+        return next;
+      });
+      setCaption('');
+      return;
+    }
+
     const activeUid = await ensureOwnerReady();
     if (!activeUid) return;
 
@@ -313,16 +376,25 @@ export const ProfileMediaModal: React.FC<ProfileMediaModalProps> = ({
 
   const handleSaveProfileMeta = async () => {
     if (!target) return;
+    const cleanCallsign = callsignDraft.trim() || target.callsign;
+
+    if (!isSupabaseConfigured) {
+      if (isLocalOwnTarget && onCallsignUpdated) {
+        onCallsignUpdated(cleanCallsign);
+      }
+      return;
+    }
+
     const activeUid = await ensureOwnerReady();
     if (!activeUid) return;
 
-    const cleanCallsign = callsignDraft.trim() || target.callsign;
     setSavingProfile(true);
     const res = await upsertOwnGpsProfile({
       targetId: target.id,
       ownerUserId: activeUid,
       callsign: cleanCallsign,
       bio: bioDraft.trim(),
+      avatarUrl: avatarUrl ?? profile?.avatar_url ?? undefined,
       lat: target.lat,
       lon: target.lon,
       alt: target.alt,
@@ -339,8 +411,52 @@ export const ProfileMediaModal: React.FC<ProfileMediaModalProps> = ({
     }
   };
 
+  const handleChangeAvatar = async () => {
+    if (!target || !isOwner) return;
+    const picked = await pickProfileAvatarImage();
+    if (!picked) return;
+
+    // Immediately show cropped data URL in 3D view & profile header
+    onAvatarUpdated?.(target.id, picked.dataUrl);
+
+    if (isSupabaseConfigured) {
+      const activeUid = await ensureOwnerReady();
+      if (activeUid) {
+        const uploaded = await uploadProfileAvatar({
+          targetId: target.id,
+          ownerUserId: activeUid,
+          uri: picked.uri,
+          mimeType: picked.mimeType,
+        });
+        const finalUrl = uploaded.publicUrl || picked.dataUrl;
+        onAvatarUpdated?.(target.id, finalUrl);
+        await upsertOwnGpsProfile({
+          targetId: target.id,
+          ownerUserId: activeUid,
+          callsign: callsignDraft.trim() || target.callsign,
+          bio: bioDraft.trim(),
+          avatarUrl: finalUrl,
+          lat: target.lat,
+          lon: target.lon,
+          alt: target.alt,
+          floor: target.floor,
+        });
+      }
+    }
+  };
+
   const handleDeleteMedia = (item: ProfileMediaRow) => {
     const runDelete = async () => {
+      if (item.storage_path === 'local' || !isSupabaseConfigured) {
+        onLocalMediaDeleted?.(item.target_id, item.id);
+        setLightboxIdx(null);
+        setMedia((prev) => {
+          const next = prev.filter((m) => m.id !== item.id);
+          onMediaCountChanged?.(item.target_id, next.length);
+          return next;
+        });
+        return;
+      }
       const { error } = await deleteProfileMediaItem(item);
       if (error) {
         if (Platform.OS === 'web') window.alert(error);
@@ -369,6 +485,17 @@ export const ProfileMediaModal: React.FC<ProfileMediaModalProps> = ({
   const activeLightboxItem =
     lightboxIdx !== null && media[lightboxIdx] ? media[lightboxIdx] : null;
 
+  const displayAvatar = avatarUrl || target.avatarUrl || profile?.avatar_url || null;
+  const displayInitials =
+    (profile?.callsign || target.callsign || 'TR')
+      .replace(/[^a-zA-Z0-9 ]/g, '')
+      .trim()
+      .split(/\s+/)
+      .map((w) => w[0])
+      .join('')
+      .slice(0, 2)
+      .toUpperCase() || 'TR';
+
   return (
     <Modal visible={visible} animationType="slide" transparent onRequestClose={onClose}>
       <View style={styles.backdrop}>
@@ -376,7 +503,22 @@ export const ProfileMediaModal: React.FC<ProfileMediaModalProps> = ({
           {/* Sheet Header */}
           <View style={styles.sheetHeader}>
             <View style={styles.titleBlock}>
-              <View style={[styles.targetDot, { backgroundColor: target.color }]} />
+              <Pressable
+                style={[styles.profileAvatarWrap, { borderColor: target.color }]}
+                onPress={isOwner ? handleChangeAvatar : undefined}
+                disabled={!isOwner}
+              >
+                {displayAvatar ? (
+                  <Image source={{ uri: displayAvatar }} style={styles.profileAvatarImg} />
+                ) : (
+                  <Text style={styles.profileAvatarInitials}>{displayInitials}</Text>
+                )}
+                {isOwner && (
+                  <View style={styles.avatarEditBadge}>
+                    <Text style={styles.avatarEditBadgeText}>📷</Text>
+                  </View>
+                )}
+              </Pressable>
               <View style={{ flex: 1 }}>
                 <View style={styles.titleRow}>
                   <Text style={styles.sheetTitle} numberOfLines={1}>
@@ -400,6 +542,14 @@ export const ProfileMediaModal: React.FC<ProfileMediaModalProps> = ({
             </View>
 
             <View style={styles.headerBtns}>
+              <Pressable
+                style={[styles.miniBtn, isSolo && styles.miniBtnGold]}
+                onPress={() => onToggleSolo(target.id)}
+              >
+                <Text style={[styles.miniBtnText, isSolo && styles.miniBtnTextGold]}>
+                  {isSolo ? '★ SOLO' : 'SOLO'}
+                </Text>
+              </Pressable>
               <Pressable
                 style={[styles.miniBtn, isLocked && styles.miniBtnGold]}
                 onPress={() => onToggleLock(target.id)}
@@ -704,6 +854,37 @@ const styles = StyleSheet.create({
     borderBottomColor: stitch.colors.outlineVariant,
   },
   titleBlock: { flexDirection: 'row', alignItems: 'center', flex: 1, marginRight: 8 },
+  profileAvatarWrap: {
+    width: 48,
+    height: 48,
+    borderRadius: 24,
+    borderWidth: 2.5,
+    backgroundColor: stitch.colors.surfaceContainer,
+    alignItems: 'center',
+    justifyContent: 'center',
+    marginRight: 10,
+    position: 'relative',
+    overflow: 'hidden',
+  },
+  profileAvatarImg: {
+    width: '100%',
+    height: '100%',
+  },
+  profileAvatarInitials: {
+    color: stitch.colors.onSurface,
+    fontSize: 15,
+    fontWeight: '900',
+  },
+  avatarEditBadge: {
+    position: 'absolute',
+    bottom: 0,
+    left: 0,
+    right: 0,
+    backgroundColor: 'rgba(9, 13, 22, 0.72)',
+    alignItems: 'center',
+    paddingVertical: 1,
+  },
+  avatarEditBadgeText: { fontSize: 9 },
   targetDot: { width: 12, height: 12, borderRadius: 6, marginRight: 10 },
   titleRow: { flexDirection: 'row', alignItems: 'center', flexWrap: 'wrap', gap: 6 },
   sheetTitle: { color: stitch.colors.onSurface, fontSize: 16, fontWeight: '800', letterSpacing: 0.5 },

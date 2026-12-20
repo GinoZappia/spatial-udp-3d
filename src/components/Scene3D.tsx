@@ -57,24 +57,57 @@ const SCENE_HTML = `<!DOCTYPE html>
   .tag {
     position: absolute;
     transform: translate(-50%, -142%);
-    padding: 5px 9px;
-    border-radius: 9px;
+    padding: 5px 9px 5px 6px;
+    border-radius: 12px;
     font-size: 11px;
     font-weight: 700;
     color: #DFE2EF;
-    background: rgba(16, 21, 32, 0.92);
+    background: rgba(16, 21, 32, 0.94);
     border: 1.5px solid #7BD0FF;
     white-space: nowrap;
     letter-spacing: 0.4px;
     font-variant-numeric: tabular-nums;
-    box-shadow: 0 3px 12px rgba(0,0,0,0.65);
+    box-shadow: 0 3px 14px rgba(0,0,0,0.68);
     pointer-events: auto;
     cursor: pointer;
     user-select: none;
     -webkit-tap-highlight-color: transparent;
+    display: flex;
+    align-items: center;
+    gap: 8px;
   }
   .tag:hover { border-color: #FACC15; background: rgba(24, 32, 48, 0.98); }
   .tag:active { transform: translate(-50%, -142%) scale(0.95); }
+  .tag-avatar-slot {
+    width: 32px;
+    height: 32px;
+    border-radius: 50%;
+    flex-shrink: 0;
+    overflow: hidden;
+    border: 2px solid #FACC15;
+    background: #1C212E;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    box-shadow: 0 2px 8px rgba(0,0,0,0.55);
+  }
+  .tag-avatar-img {
+    width: 100%;
+    height: 100%;
+    object-fit: cover;
+    display: block;
+  }
+  .tag-avatar-initials {
+    font-size: 11px;
+    font-weight: 900;
+    color: #DFE2EF;
+    letter-spacing: 0.5px;
+  }
+  .tag-body {
+    display: flex;
+    flex-direction: column;
+    min-width: 0;
+  }
   .tag .row1 { display: flex; align-items: center; gap: 5px; }
   .tag .sub { color: #B8C0D2; font-weight: 500; font-size: 10px; font-family: monospace; }
   .tag .own {
@@ -1455,13 +1488,36 @@ function getOrCreateTargetVisual(t) {
   const label = document.createElement('div');
   label.className = 'tag';
   label.style.borderColor = hex;
+
+  const avatarSlot = document.createElement('div');
+  avatarSlot.className = 'tag-avatar-slot';
+  avatarSlot.style.borderColor = hex;
+
+  const bodySlot = document.createElement('div');
+  bodySlot.className = 'tag-body';
+
+  label.appendChild(avatarSlot);
+  label.appendChild(bodySlot);
+
   label.addEventListener('click', (ev) => {
     ev.stopPropagation();
     postToHost({ type: 'selectProfile', targetId: t.id });
   });
   labelsEl.appendChild(label);
 
-  item = { root, sphere, hitMesh, halo, headingPivot, dropLine, trailLine, label };
+  item = {
+    root,
+    sphere,
+    hitMesh,
+    halo,
+    headingPivot,
+    dropLine,
+    trailLine,
+    label,
+    avatarSlot,
+    bodySlot,
+    lastAvatarSig: null,
+  };
   targetMeshes.set(t.id, item);
   return item;
 }
@@ -1587,15 +1643,41 @@ function updateTargets(targets) {
     const lonStr = typeof t.lon === 'number' ? t.lon.toFixed(5) : '—';
     const count = Number(mediaCounts[t.id] || 0);
     const isMe = myTargetId && t.id === myTargetId;
+    const avatarUrl = typeof t.avatarUrl === 'string' && t.avatarUrl.trim() ? t.avatarUrl.trim() : '';
+    const initials = (t.callsign || 'TR')
+      .replace(/[^a-zA-Z0-9 ]/g, '')
+      .trim()
+      .split(/\s+/)
+      .map((w) => w[0])
+      .join('')
+      .slice(0, 2)
+      .toUpperCase() || 'TR';
+    const avatarSig = avatarUrl + '|' + initials + '|' + (t.color || '');
 
-    item.label.innerHTML =
+    if (item.lastAvatarSig !== avatarSig) {
+      item.lastAvatarSig = avatarSig;
+      item.avatarSlot.style.borderColor = t.color || '#7BD0FF';
+      if (avatarUrl) {
+        item.avatarSlot.innerHTML = '';
+        const imgEl = document.createElement('img');
+        imgEl.className = 'tag-avatar-img';
+        imgEl.src = avatarUrl;
+        imgEl.alt = t.callsign || 'Tracker';
+        item.avatarSlot.appendChild(imgEl);
+      } else {
+        item.avatarSlot.innerHTML =
+          '<span class="tag-avatar-initials">' + escapeHtml(initials) + '</span>';
+      }
+    }
+
+    item.bodySlot.innerHTML =
       '<div class="row1">' +
       '<span>' + escapeHtml(t.callsign) + '</span>' +
       (isMe ? '<span class="own">YOU</span>' : '') +
       '<span class="sub">F' + t.floor + ' · ' + relY.toFixed(1) + 'm</span>' +
       (count > 0 ? '<span class="media-badge">📷 ' + count + '</span>' : '') +
       '</div>' +
-      '<span class="gps">' + latStr + ', ' + lonStr + ' · CLICK PROFILE</span>';
+      '<span class="gps">' + latStr + ', ' + lonStr + ' · TAP PROFILE &amp; SOLO</span>';
   }
 }
 

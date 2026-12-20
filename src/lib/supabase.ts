@@ -139,6 +139,7 @@ export async function upsertOwnGpsProfile(params: {
   ownerUserId: string;
   callsign: string;
   bio?: string;
+  avatarUrl?: string | null;
   lat?: number;
   lon?: number;
   alt?: number;
@@ -153,6 +154,7 @@ export async function upsertOwnGpsProfile(params: {
     updated_at: new Date().toISOString(),
   };
   if (typeof params.bio === 'string') row.bio = params.bio;
+  if (typeof params.avatarUrl === 'string') row.avatar_url = params.avatarUrl;
   if (typeof params.lat === 'number') row.last_lat = params.lat;
   if (typeof params.lon === 'number') row.last_lon = params.lon;
   if (typeof params.alt === 'number') row.last_alt = params.alt;
@@ -224,6 +226,64 @@ export async function fetchAllMediaCounts(): Promise<Record<string, number>> {
     counts[row.target_id] = (counts[row.target_id] || 0) + 1;
   }
   return counts;
+}
+
+export async function fetchAllProfileAvatars(): Promise<Record<string, string>> {
+  if (!supabase) return {};
+  const { data, error } = await supabase
+    .from('gps_profiles')
+    .select('target_id, avatar_url')
+    .not('avatar_url', 'is', null);
+  if (error || !data) return {};
+  const avatars: Record<string, string> = {};
+  for (const row of data as Array<{ target_id: string; avatar_url: string | null }>) {
+    if (row.avatar_url) avatars[row.target_id] = row.avatar_url;
+  }
+  return avatars;
+}
+
+export async function uploadProfileAvatar(params: {
+  targetId: string;
+  ownerUserId: string;
+  uri: string;
+  mimeType?: string | null;
+}) {
+  if (!supabase) return { publicUrl: null, error: 'Supabase not configured' };
+
+  try {
+    const response = await fetch(params.uri);
+    const arrayBuffer = await response.arrayBuffer();
+    const contentType = params.mimeType || 'image/jpeg';
+    const ext = contentType.includes('png')
+      ? 'png'
+      : contentType.includes('webp')
+        ? 'webp'
+        : 'jpg';
+    const sanitizedTarget = params.targetId.replace(/[^a-zA-Z0-9_-]/g, '_');
+    const storagePath = `${params.ownerUserId}/${sanitizedTarget}/avatar-${Date.now()}.${ext}`;
+
+    const { error: uploadError } = await supabase.storage
+      .from(PROFILE_MEDIA_BUCKET)
+      .upload(storagePath, arrayBuffer, {
+        contentType,
+        upsert: true,
+      });
+
+    if (uploadError) {
+      return { publicUrl: null, error: uploadError.message };
+    }
+
+    const { data: urlData } = supabase.storage
+      .from(PROFILE_MEDIA_BUCKET)
+      .getPublicUrl(storagePath);
+
+    return { publicUrl: urlData.publicUrl, error: null };
+  } catch (e: unknown) {
+    return {
+      publicUrl: null,
+      error: e instanceof Error ? e.message : 'Avatar upload failed',
+    };
+  }
 }
 
 export async function uploadProfileMediaItem(params: {

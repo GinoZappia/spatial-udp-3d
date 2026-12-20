@@ -1,6 +1,7 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   Alert,
+  Image,
   Platform,
   Pressable,
   ScrollView,
@@ -20,6 +21,7 @@ import * as FileSystem from 'expo-file-system';
 
 import { type Map3DMode, type Map3DStatus, Scene3D } from './src/components/Scene3D';
 import { ProfileMediaModal } from './src/components/ProfileMediaModal';
+import { TrackerOnboardingModal } from './src/components/TrackerOnboardingModal';
 import { HospitalAccessApp } from './src/components/HospitalAccessApp';
 import { parseInitialHospitalLink } from './src/lib/hospitalAccess';
 import {
@@ -34,10 +36,13 @@ import {
   createTrackingSession,
   ensureDeviceIdentity,
   fetchAllMediaCounts,
+  fetchAllProfileAvatars,
   isSupabaseConfigured,
   logTrackPoints,
+  type ProfileMediaRow,
   saveSiteOrigin,
   supabase,
+  uploadProfileAvatar,
   upsertOwnGpsProfile,
 } from './src/lib/supabase';
 import { stitch } from './src/theme/stitchTokens';
@@ -55,6 +60,7 @@ interface SavedSiteRow {
 
 const EARTH_RADIUS_M = 6378137;
 const GOOGLE_KEY_STORAGE = '@spatial_google_maps_api_key';
+const TRACKER_PROFILE_STORAGE = '@spatial_tracker_profile_v1';
 
 function MainApp() {
   const initialHospitalLink = useMemo(() => parseInitialHospitalLink(), []);
@@ -89,8 +95,16 @@ function MainApp() {
   const [myTargetId, setMyTargetId] = useState<string>('phone-local');
   const [anonymousDisabled, setAnonymousDisabled] = useState(false);
   const [lockedTargetId, setLockedTargetId] = useState<string | null>('phone-local');
+  const [soloTargetId, setSoloTargetId] = useState<string | null>(null);
+  const [hiddenTargetIds, setHiddenTargetIds] = useState<Record<string, boolean>>({});
   const [selectedProfileId, setSelectedProfileId] = useState<string | null>(null);
   const [mediaCounts, setMediaCounts] = useState<Record<string, number>>({});
+  const [myAvatarUrl, setMyAvatarUrl] = useState<string | null>(null);
+  const [profileAvatars, setProfileAvatars] = useState<Record<string, string>>({});
+  const [localMediaByTarget, setLocalMediaByTarget] = useState<Record<string, ProfileMediaRow[]>>({});
+  const [hasCompletedOnboarding, setHasCompletedOnboarding] = useState(false);
+  const [showOnboardingModal, setShowOnboardingModal] = useState(false);
+  const [locationApprovedToStart, setLocationApprovedToStart] = useState(false);
   const myTargetIdRef = useRef<string>('phone-local');
   myTargetIdRef.current = myTargetId;
 
@@ -130,17 +144,47 @@ function MainApp() {
   const wsRef = useRef<WebSocket | null>(null);
   const simMapRef = useRef<Map<string, TargetState>>(new Map());
 
+  // Enrich every tracker with latest avatar URL & callsign
+  const enrichedTargets = useMemo(() => {
+    return targets.map((t) => {
+      const isMe = t.id === myTargetId;
+      const avatarUrl =
+        (isMe && myAvatarUrl ? myAvatarUrl : null) ||
+        profileAvatars[t.id] ||
+        t.avatarUrl ||
+        null;
+      return {
+        ...t,
+        callsign: isMe ? beaconCallsign || t.callsign : t.callsign,
+        avatarUrl,
+      };
+    });
+  }, [targets, myTargetId, myAvatarUrl, profileAvatars, beaconCallsign]);
+
+  // Targets currently visible in the 3D scene (honors Solo mode and per-tracker Eye toggle)
+  const visibleTargetsForScene = useMemo(() => {
+    if (soloTargetId) {
+      return enrichedTargets.filter((t) => t.id === soloTargetId);
+    }
+    return enrichedTargets.filter((t) => !hiddenTargetIds[t.id]);
+  }, [enrichedTargets, soloTargetId, hiddenTargetIds]);
+
+  const soloTarget = useMemo(() => {
+    if (!soloTargetId) return null;
+    return enrichedTargets.find((t) => t.id === soloTargetId) ?? null;
+  }, [soloTargetId, enrichedTargets]);
+
   // Identify primary phone GPS target for the on-screen visualization HUD
   const primaryPhoneTarget = useMemo(() => {
-    const sensa = targets.find((t) => t.source === 'sensagram');
-    const localPhone = targets.find((t) => t.id === myTargetId);
-    return sensa ?? localPhone ?? targets[0] ?? null;
-  }, [targets, myTargetId]);
+    const sensa = enrichedTargets.find((t) => t.source === 'sensagram');
+    const localPhone = enrichedTargets.find((t) => t.id === myTargetId);
+    return sensa ?? localPhone ?? enrichedTargets[0] ?? null;
+  }, [enrichedTargets, myTargetId]);
 
   const selectedProfileTarget = useMemo(() => {
     if (!selectedProfileId) return null;
-    return targets.find((t) => t.id === selectedProfileId) ?? null;
-  }, [selectedProfileId, targets]);
+    return enrichedTargets.find((t) => t.id === selectedProfileId) ?? null;
+  }, [selectedProfileId, enrichedTargets]);
 
   // 0. Initialize Per-Phone Supabase Anonymous Identity, Google Maps API Key & Media Counts
   const initDeviceIdentity = async (): Promise<string | null> => {
@@ -169,6 +213,7 @@ function MainApp() {
         targetId: identity.targetId,
         ownerUserId: identity.userId,
         callsign: beaconCallsign || 'MY-PHONE',
+        avatarUrl: myAvatarUrl ?? undefined,
       });
     }
     return identity.userId;
@@ -187,9 +232,37 @@ function MainApp() {
           setGoogleKeyDraft(storedKey);
         }
       } catch {}
+
+      try {
+        const rawProfile = await AsyncStorage.getItem(TRACKER_PROFILE_STORAGE);
+        if (rawProfile) {
+          const saved = JSON.parse(rawProfile) as {
+            name?: string;
+            avatarUrl?: string | null;
+            onboarded?: boolean;
+          };
+          if (saved.name) setBeaconCallsign(saved.name);
+          if (saved.avatarUrl) setMyAvatarUrl(saved.avatarUrl);
+          if (saved.onboarded) {
+            setHasCompletedOnboarding(true);
+            setLocationApprovedToStart(true);
+            return;
+          }
+        }
+      } catch {}
+
+      // First visit to Spatial UDP 3D -> prompt for Location + Tracker Name + Profile Pic
+      if (!initialHospitalLink.isStandaloneLink) {
+        setShowOnboardingModal(true);
+      } else {
+        setLocationApprovedToStart(true);
+      }
     })();
 
     fetchAllMediaCounts().then(setMediaCounts).catch(() => {});
+    fetchAllProfileAvatars().then((av) => {
+      setProfileAvatars((prev) => ({ ...av, ...prev }));
+    }).catch(() => {});
 
     if (!supabase) return;
     const ch = supabase
@@ -201,11 +274,107 @@ function MainApp() {
           fetchAllMediaCounts().then(setMediaCounts).catch(() => {});
         }
       )
+      .on(
+        'postgres_changes',
+        { event: '*', schema: 'public', table: 'gps_profiles' },
+        () => {
+          fetchAllProfileAvatars().then((av) => {
+            setProfileAvatars((prev) => ({ ...prev, ...av }));
+          }).catch(() => {});
+        }
+      )
       .subscribe();
     return () => {
       supabase?.removeChannel(ch);
     };
   }, []);
+
+  const persistLocalTrackerProfile = async (name: string, avatar: string | null) => {
+    try {
+      await AsyncStorage.setItem(
+        TRACKER_PROFILE_STORAGE,
+        JSON.stringify({ name, avatarUrl: avatar, onboarded: true })
+      );
+    } catch {}
+  };
+
+  const handleCompleteOnboarding = async (params: {
+    trackerName: string;
+    avatarUrl: string | null;
+    requestLocation: boolean;
+  }) => {
+    const cleanName = params.trackerName.trim() || 'MY-PHONE';
+    setBeaconCallsign(cleanName);
+    setMyAvatarUrl(params.avatarUrl);
+    if (params.avatarUrl) {
+      setProfileAvatars((prev) => ({ ...prev, [myTargetIdRef.current]: params.avatarUrl! }));
+    }
+    setTargets((prev) =>
+      prev.map((t) =>
+        t.id === myTargetIdRef.current
+          ? { ...t, callsign: cleanName, avatarUrl: params.avatarUrl }
+          : t
+      )
+    );
+    await persistLocalTrackerProfile(cleanName, params.avatarUrl);
+    setHasCompletedOnboarding(true);
+    setShowOnboardingModal(false);
+    setLocationApprovedToStart(true);
+
+    if (isSupabaseConfigured && myUserId) {
+      let cloudAvatar = params.avatarUrl;
+      if (params.avatarUrl && params.avatarUrl.startsWith('data:')) {
+        const up = await uploadProfileAvatar({
+          targetId: myTargetIdRef.current,
+          ownerUserId: myUserId,
+          uri: params.avatarUrl,
+          mimeType: 'image/jpeg',
+        });
+        if (up.publicUrl) {
+          cloudAvatar = up.publicUrl;
+          setMyAvatarUrl(up.publicUrl);
+          setProfileAvatars((prev) => ({ ...prev, [myTargetIdRef.current]: up.publicUrl! }));
+        }
+      }
+      await upsertOwnGpsProfile({
+        targetId: myTargetIdRef.current,
+        ownerUserId: myUserId,
+        callsign: cleanName,
+        avatarUrl: cloudAvatar ?? undefined,
+      });
+    }
+  };
+
+  const handleSkipOnboarding = () => {
+    setShowOnboardingModal(false);
+    setLocationApprovedToStart(true);
+    if (!hasCompletedOnboarding) {
+      setHasCompletedOnboarding(true);
+      persistLocalTrackerProfile(beaconCallsign || 'MY-PHONE', myAvatarUrl);
+    }
+  };
+
+  const handleSelectTrackerAndSolo = (tid: string) => {
+    setHiddenTargetIds((prev) => {
+      if (!prev[tid]) return prev;
+      const next = { ...prev };
+      delete next[tid];
+      return next;
+    });
+    setSoloTargetId(tid);
+    setLockedTargetId(tid);
+    setSelectedProfileId(tid);
+  };
+
+  const handleToggleTrackerVisibility = (tid: string) => {
+    setHiddenTargetIds((prev) => {
+      const nextHidden = !prev[tid];
+      if (nextHidden && soloTargetId === tid) {
+        setSoloTargetId(null);
+      }
+      return { ...prev, [tid]: nextHidden };
+    });
+  };
 
   const handleSaveGoogleApiKey = async () => {
     const clean = googleKeyDraft.trim();
@@ -292,6 +461,9 @@ function MainApp() {
           ];
         });
       }
+
+      // Wait for user onboarding confirmation before prompting browser/OS location permission
+      if (!locationApprovedToStart) return;
 
       const { status } = await Location.requestForegroundPermissionsAsync();
       if (cancelled) return;
@@ -405,7 +577,7 @@ function MainApp() {
       locSub?.remove();
       baroSub?.remove();
     };
-  }, [beaconActive, beaconCallsign]);
+  }, [beaconActive, beaconCallsign, locationApprovedToStart]);
 
   // 2. Built-in Multi-Floor 3D Companion Simulator (weaves around your real GPS origin)
   useEffect(() => {
@@ -797,6 +969,19 @@ function MainApp() {
 
         <View style={styles.headerActions}>
           <Pressable
+            style={styles.headerAvatarBtn}
+            onPress={() => setShowOnboardingModal(true)}
+          >
+            {myAvatarUrl ? (
+              <Image source={{ uri: myAvatarUrl }} style={styles.headerAvatarImg} />
+            ) : (
+              <Text style={styles.headerAvatarPlaceholder}>👤</Text>
+            )}
+            <Text style={styles.pillText} numberOfLines={1}>
+              {beaconCallsign || 'ME'}
+            </Text>
+          </Pressable>
+          <Pressable
             style={[styles.pillBtn, xrayMode && styles.pillBtnGold]}
             onPress={() => setXrayMode((v) => !v)}
           >
@@ -814,7 +999,7 @@ function MainApp() {
       {tab === 'view3d' && (
         <View style={styles.flex1}>
           <Scene3D
-            targets={targets}
+            targets={visibleTargetsForScene}
             origin={origin}
             activeFloor={activeFloor}
             xrayMode={xrayMode}
@@ -824,10 +1009,7 @@ function MainApp() {
             googleMapsApiKey={googleMapsApiKey}
             mediaCounts={mediaCounts}
             myTargetId={myTargetId}
-            onSelectTarget={(tid) => {
-              setLockedTargetId(tid);
-              setSelectedProfileId(tid);
-            }}
+            onSelectTarget={handleSelectTrackerAndSolo}
             onMapStatusChange={setMapStatus}
           />
 
@@ -860,7 +1042,7 @@ function MainApp() {
                 {primaryPhoneTarget && (
                   <Pressable
                     style={styles.myMediaBtn}
-                    onPress={() => setSelectedProfileId(primaryPhoneTarget.id)}
+                    onPress={() => handleSelectTrackerAndSolo(primaryPhoneTarget.id)}
                   >
                     <Text style={styles.myMediaBtnText}>
                       📷 {mediaCounts[primaryPhoneTarget.id] || 0}
@@ -977,56 +1159,116 @@ function MainApp() {
             })}
           </View>
 
-          {/* Bottom Horizontal Clickable GPS Profile & Media Cards */}
+          {/* Floating Solo Banner (lets user see only the tapped tracker on 3D screen or return to all) */}
+          {soloTarget && (
+            <View style={styles.soloBanner}>
+              <Text style={styles.soloBannerText} numberOfLines={1}>
+                ★ SOLOING: {soloTarget.callsign}
+              </Text>
+              <Pressable
+                style={styles.soloExitBtn}
+                onPress={() => setSoloTargetId(null)}
+              >
+                <Text style={styles.soloExitBtnText}>SHOW ALL</Text>
+              </Pressable>
+            </View>
+          )}
+
+          {/* Bottom Horizontal Clickable GPS Profile & Media Cards with Per-Tracker Eye Toggle */}
           <ScrollView
             horizontal
             showsHorizontalScrollIndicator={false}
             style={styles.targetStrip}
             contentContainerStyle={styles.targetStripContent}
           >
-            {targets.map((t) => {
+            {enrichedTargets.map((t) => {
               const locked = lockedTargetId === t.id;
+              const isSoloed = soloTargetId === t.id;
+              const isHidden = Boolean(hiddenTargetIds[t.id]) || (soloTargetId !== null && !isSoloed);
+              const isManuallyHidden = Boolean(hiddenTargetIds[t.id]);
               const isMe = t.id === myTargetId;
               const count = mediaCounts[t.id] || 0;
               return (
-                <Pressable
+                <View
                   key={t.id}
-                  onPress={() => {
-                    setLockedTargetId(t.id);
-                    setSelectedProfileId(t.id);
-                  }}
                   style={[
                     styles.targetCard,
-                    locked && styles.targetCardLocked,
+                    (locked || isSoloed) && styles.targetCardLocked,
+                    isHidden && styles.targetCardHidden,
                     {
-                      borderColor: isMe
+                      borderColor: isSoloed
                         ? stitch.colors.primaryContainer
-                        : locked
-                          ? stitch.colors.secondary
-                          : stitch.colors.outlineVariant,
+                        : isMe
+                          ? stitch.colors.primaryContainer
+                          : locked
+                            ? stitch.colors.secondary
+                            : stitch.colors.outlineVariant,
                     },
                   ]}
                 >
-                  <View style={[styles.dot, { backgroundColor: t.color }]} />
-                  <View>
-                    <View style={styles.targetTitleRow}>
-                      <Text style={styles.targetName}>
-                        {t.callsign} {locked ? '◎' : ''}
-                      </Text>
-                      {isMe && (
-                        <View style={styles.ownPill}>
-                          <Text style={styles.ownPillText}>YOU</Text>
+                  <Pressable
+                    style={styles.targetCardMain}
+                    onPress={() => handleSelectTrackerAndSolo(t.id)}
+                  >
+                    {t.avatarUrl ? (
+                      <Image
+                        source={{ uri: t.avatarUrl }}
+                        style={[styles.cardAvatarImg, { borderColor: t.color }]}
+                      />
+                    ) : (
+                      <View style={[styles.dot, { backgroundColor: t.color }]} />
+                    )}
+                    <View>
+                      <View style={styles.targetTitleRow}>
+                        <Text style={styles.targetName}>
+                          {t.callsign} {isSoloed ? '★' : locked ? '◎' : ''}
+                        </Text>
+                        {isMe && (
+                          <View style={styles.ownPill}>
+                            <Text style={styles.ownPillText}>YOU</Text>
+                          </View>
+                        )}
+                        <View style={styles.mediaCountPill}>
+                          <Text style={styles.mediaCountText}>📷 {count}</Text>
                         </View>
-                      )}
-                      <View style={styles.mediaCountPill}>
-                        <Text style={styles.mediaCountText}>📷 {count}</Text>
                       </View>
+                      <Text style={styles.targetMeta}>
+                        F{t.floor} · {t.y.toFixed(1)}m ·{' '}
+                        {isManuallyHidden
+                          ? 'HIDDEN'
+                          : isSoloed
+                            ? 'SOLO ACTIVE'
+                            : isMe
+                              ? 'TAP PROFILE'
+                              : 'TAP SOLO'}
+                      </Text>
                     </View>
-                    <Text style={styles.targetMeta}>
-                      F{t.floor} · {t.y.toFixed(1)}m · {isMe ? 'TAP TO UPLOAD' : 'TAP PROFILE'}
+                  </Pressable>
+
+                  {/* Per-Tracker Eye Visibility Toggle */}
+                  <Pressable
+                    style={[
+                      styles.eyeBtn,
+                      isManuallyHidden && styles.eyeBtnHidden,
+                    ]}
+                    accessibilityLabel={
+                      isManuallyHidden
+                        ? `Show ${t.callsign} tracker tag`
+                        : `Hide ${t.callsign} tracker tag`
+                    }
+                    onPress={() => handleToggleTrackerVisibility(t.id)}
+                  >
+                    <Text
+                      style={[
+                        styles.eyeBtnIcon,
+                        isManuallyHidden && styles.eyeBtnIconHidden,
+                      ]}
+                    >
+                      👁
                     </Text>
-                  </View>
-                </Pressable>
+                    {isManuallyHidden && <View style={styles.eyeSlash} />}
+                  </Pressable>
+                </View>
               );
             })}
           </ScrollView>
@@ -1303,13 +1545,53 @@ function MainApp() {
         myTargetId={myTargetId}
         anonymousDisabled={anonymousDisabled}
         isLocked={Boolean(selectedProfileTarget && lockedTargetId === selectedProfileTarget.id)}
+        isSolo={Boolean(selectedProfileTarget && soloTargetId === selectedProfileTarget.id)}
+        avatarUrl={selectedProfileTarget?.avatarUrl ?? null}
+        localMediaItems={
+          selectedProfileTarget ? localMediaByTarget[selectedProfileTarget.id] ?? [] : []
+        }
         onClose={() => setSelectedProfileId(null)}
         onToggleLock={(tid) => setLockedTargetId((prev) => (prev === tid ? null : tid))}
-        onCallsignUpdated={(next) => setBeaconCallsign(next)}
+        onToggleSolo={(tid) => setSoloTargetId((prev) => (prev === tid ? null : tid))}
+        onCallsignUpdated={(next) => {
+          setBeaconCallsign(next);
+          persistLocalTrackerProfile(next, myAvatarUrl);
+        }}
+        onAvatarUpdated={(tid, nextAvatar) => {
+          setProfileAvatars((prev) => ({ ...prev, [tid]: nextAvatar }));
+          if (tid === myTargetId) {
+            setMyAvatarUrl(nextAvatar);
+            persistLocalTrackerProfile(beaconCallsign || 'MY-PHONE', nextAvatar);
+          }
+        }}
         onMediaCountChanged={(tid, count) =>
           setMediaCounts((prev) => ({ ...prev, [tid]: count }))
         }
+        onLocalMediaAdded={(tid, items) => {
+          setLocalMediaByTarget((prev) => {
+            const nextList = [...items, ...(prev[tid] ?? [])];
+            setMediaCounts((c) => ({ ...c, [tid]: nextList.length }));
+            return { ...prev, [tid]: nextList };
+          });
+        }}
+        onLocalMediaDeleted={(tid, itemId) => {
+          setLocalMediaByTarget((prev) => {
+            const nextList = (prev[tid] ?? []).filter((m) => m.id !== itemId);
+            setMediaCounts((c) => ({ ...c, [tid]: nextList.length }));
+            return { ...prev, [tid]: nextList };
+          });
+        }}
         onRetryAuth={initDeviceIdentity}
+      />
+
+      {/* First-Login Location + Tracker Name + Profile Picture Setup Modal */}
+      <TrackerOnboardingModal
+        visible={showOnboardingModal && program === 'udp'}
+        initialName={beaconCallsign}
+        initialAvatarUrl={myAvatarUrl}
+        isFirstRun={!hasCompletedOnboarding}
+        onComplete={handleCompleteOnboarding}
+        onSkip={handleSkipOnboarding}
       />
 
       {/* Bottom Tactical Tab Bar */}
@@ -1407,7 +1689,28 @@ const styles = StyleSheet.create({
     fontWeight: '600',
     letterSpacing: 0.5,
   },
-  headerActions: { flexDirection: 'row', gap: 8 },
+  headerActions: { flexDirection: 'row', gap: 8, alignItems: 'center' },
+  headerAvatarBtn: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 6,
+    minHeight: 36,
+    maxWidth: 132,
+    paddingLeft: 5,
+    paddingRight: 10,
+    borderRadius: stitch.radius.full,
+    backgroundColor: stitch.colors.surfaceContainer,
+    borderWidth: 1,
+    borderColor: stitch.colors.primaryContainer,
+  },
+  headerAvatarImg: {
+    width: 24,
+    height: 24,
+    borderRadius: 12,
+  },
+  headerAvatarPlaceholder: {
+    fontSize: 13,
+  },
   pillBtn: {
     minHeight: 36,
     paddingHorizontal: 12,
@@ -1590,21 +1893,100 @@ const styles = StyleSheet.create({
   floorBtnText: { color: stitch.colors.onSurfaceVariant, fontSize: 11, fontWeight: '800' },
   floorBtnTextActive: { color: stitch.colors.onPrimaryContainer },
 
+  // Solo Mode Floating Banner
+  soloBanner: {
+    position: 'absolute',
+    bottom: 84,
+    left: 12,
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 10,
+    backgroundColor: 'rgba(20, 25, 35, 0.94)',
+    borderWidth: 1.5,
+    borderColor: stitch.colors.primaryContainer,
+    borderRadius: stitch.radius.full,
+    paddingLeft: 12,
+    paddingRight: 6,
+    paddingVertical: 5,
+    zIndex: 25,
+  },
+  soloBannerText: {
+    color: stitch.colors.primaryContainer,
+    fontSize: 11,
+    fontWeight: '900',
+    letterSpacing: 0.5,
+    maxWidth: 190,
+  },
+  soloExitBtn: {
+    backgroundColor: stitch.colors.primaryContainer,
+    borderRadius: stitch.radius.full,
+    paddingHorizontal: 10,
+    paddingVertical: 4,
+  },
+  soloExitBtnText: {
+    color: stitch.colors.onPrimaryContainer,
+    fontSize: 10,
+    fontWeight: '900',
+  },
+
   // Bottom Target Cards
-  targetStrip: { position: 'absolute', bottom: 12, left: 0, right: 0, maxHeight: 68 },
+  targetStrip: { position: 'absolute', bottom: 12, left: 0, right: 0, maxHeight: 72 },
   targetStripContent: { paddingHorizontal: 12, gap: 8 },
   targetCard: {
     flexDirection: 'row',
     alignItems: 'center',
     gap: 8,
-    paddingHorizontal: 12,
-    paddingVertical: 10,
+    paddingLeft: 10,
+    paddingRight: 8,
+    paddingVertical: 8,
     borderRadius: stitch.radius.md,
     backgroundColor: 'rgba(20, 25, 35, 0.92)',
     borderWidth: 1.5,
   },
+  targetCardMain: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 8,
+  },
   targetCardLocked: { backgroundColor: 'rgba(28, 33, 46, 0.96)' },
+  targetCardHidden: { opacity: 0.52 },
+  cardAvatarImg: {
+    width: 30,
+    height: 30,
+    borderRadius: 15,
+    borderWidth: 1.8,
+  },
   dot: { width: 10, height: 10, borderRadius: 5 },
+  eyeBtn: {
+    width: 30,
+    height: 30,
+    borderRadius: 15,
+    backgroundColor: 'rgba(123, 208, 255, 0.14)',
+    borderWidth: 1,
+    borderColor: 'rgba(123, 208, 255, 0.45)',
+    alignItems: 'center',
+    justifyContent: 'center',
+    marginLeft: 4,
+    position: 'relative',
+  },
+  eyeBtnHidden: {
+    backgroundColor: 'rgba(147, 0, 10, 0.35)',
+    borderColor: stitch.colors.error,
+  },
+  eyeBtnIcon: {
+    fontSize: 14,
+  },
+  eyeBtnIconHidden: {
+    opacity: 0.6,
+  },
+  eyeSlash: {
+    position: 'absolute',
+    width: 20,
+    height: 2,
+    backgroundColor: stitch.colors.error,
+    transform: [{ rotate: '-45deg' }],
+    borderRadius: 1,
+  },
   targetName: { color: stitch.colors.onSurface, fontSize: 12, fontWeight: '800', letterSpacing: 0.4 },
   targetMeta: {
     color: stitch.colors.secondary,

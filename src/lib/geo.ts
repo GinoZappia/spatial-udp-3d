@@ -17,6 +17,7 @@ export interface TargetState {
   id: string;
   callsign: string;
   color: string;
+  avatarUrl?: string | null;
   lat: number;
   lon: number;
   alt: number;
