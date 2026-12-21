@@ -499,6 +499,7 @@ export const ProfileMediaModal: React.FC<ProfileMediaModalProps> = ({
   return (
     <Modal visible={visible} animationType="slide" transparent onRequestClose={onClose}>
       <View style={styles.backdrop}>
+        <Pressable style={StyleSheet.absoluteFill} onPress={onClose} />
         <View style={styles.sheet}>
           {/* Sheet Header */}
           <View style={styles.sheetHeader}>
@@ -542,6 +543,14 @@ export const ProfileMediaModal: React.FC<ProfileMediaModalProps> = ({
             </View>
 
             <View style={styles.headerBtns}>
+              <Pressable
+                style={[styles.miniBtn, { borderColor: stitch.colors.secondary }]}
+                onPress={onClose}
+              >
+                <Text style={[styles.miniBtnText, { color: stitch.colors.secondary }]}>
+                  ⌄ HIDE
+                </Text>
+              </Pressable>
               <Pressable
                 style={[styles.miniBtn, isSolo && styles.miniBtnGold]}
                 onPress={() => onToggleSolo(target.id)}

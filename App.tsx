@@ -19,11 +19,22 @@ import { Barometer } from 'expo-sensors';
 import * as DocumentPicker from 'expo-document-picker';
 import * as FileSystem from 'expo-file-system';
 
-import { type Map3DMode, type Map3DStatus, Scene3D } from './src/components/Scene3D';
+import { type Map3DMode, type Map3DStatus, type Nav3DMode, Scene3D } from './src/components/Scene3D';
 import { ProfileMediaModal } from './src/components/ProfileMediaModal';
 import { TrackerOnboardingModal } from './src/components/TrackerOnboardingModal';
 import { HospitalAccessApp } from './src/components/HospitalAccessApp';
+import { EmployeeClockInTab } from './src/components/EmployeeClockInTab';
 import { parseInitialHospitalLink } from './src/lib/hospitalAccess';
+import {
+  CLOCK_IN_LOGS_STORAGE,
+  CLOCK_IN_RECORDS_STORAGE,
+  type ClockInLogEntry,
+  createInitialClockRecords,
+  distanceToPerimeterMeters,
+  type EmployeeClockRecord,
+  isPointInPerimeter,
+  matchEmployeeByName,
+} from './src/lib/clockIn';
 import {
   DEFAULT_ORIGIN,
   GeoOrigin,
@@ -47,7 +58,7 @@ import {
 } from './src/lib/supabase';
 import { stitch } from './src/theme/stitchTokens';
 
-type AppProgram = 'udp' | 'hospital';
+type AppProgram = 'udp' | 'hospital' | 'clockin';
 type Tab = 'view3d' | 'udp' | 'cloud';
 
 interface SavedSiteRow {
@@ -78,6 +89,8 @@ function MainApp() {
   const [activeFloor, setActiveFloor] = useState<number | null>(null);
   const [xrayMode, setXrayMode] = useState(false);
   const [mapMode, setMapMode] = useState<Map3DMode>('google3d');
+  const [navMode, setNavMode] = useState<Nav3DMode>('pan');
+  const [hudCollapsed, setHudCollapsed] = useState(false);
   const [googleMapsApiKey, setGoogleMapsApiKey] = useState(
     process.env.EXPO_PUBLIC_GOOGLE_MAPS_API_KEY || ''
   );
@@ -125,6 +138,11 @@ function MainApp() {
   const [beaconActive, setBeaconActive] = useState(true);
   const [beaconCallsign, setBeaconCallsign] = useState('MY-PHONE');
   const [gpsStatus, setGpsStatus] = useState<'acquiring' | 'locked' | 'denied'>('acquiring');
+  const [liveGpsCoords, setLiveGpsCoords] = useState<{ lat: number; lon: number } | null>(null);
+  const [clockRecords, setClockRecords] = useState<Record<string, EmployeeClockRecord>>(() =>
+    createInitialClockRecords()
+  );
+  const [clockLogs, setClockLogs] = useState<ClockInLogEntry[]>([]);
   const [baroPressure, setBaroPressure] = useState<number | null>(null);
   const basePressureRef = useRef<number | null>(null);
   const baroRef = useRef<number | null>(null);
@@ -230,6 +248,18 @@ function MainApp() {
         if (storedKey && !process.env.EXPO_PUBLIC_GOOGLE_MAPS_API_KEY) {
           setGoogleMapsApiKey(storedKey);
           setGoogleKeyDraft(storedKey);
+        }
+      } catch {}
+
+      try {
+        const storedClockRecords = await AsyncStorage.getItem(CLOCK_IN_RECORDS_STORAGE);
+        if (storedClockRecords) {
+          const parsed = JSON.parse(storedClockRecords) as Record<string, EmployeeClockRecord>;
+          setClockRecords((prev) => ({ ...prev, ...parsed }));
+        }
+        const storedClockLogs = await AsyncStorage.getItem(CLOCK_IN_LOGS_STORAGE);
+        if (storedClockLogs) {
+          setClockLogs(JSON.parse(storedClockLogs) as ClockInLogEntry[]);
         }
       } catch {}
 
@@ -366,6 +396,165 @@ function MainApp() {
     setSelectedProfileId(tid);
   };
 
+  const handleDeselectTarget = () => {
+    setSoloTargetId(null);
+    setLockedTargetId(null);
+    setSelectedProfileId(null);
+  };
+
+  const handleUnlockCamera = () => {
+    setLockedTargetId(null);
+  };
+
+  const handleEmployeeSignInNameChange = (name: string) => {
+    const clean = name.trim() || 'MY-PHONE';
+    setBeaconCallsign(clean);
+    persistLocalTrackerProfile(clean, myAvatarUrl);
+    setTargets((prev) =>
+      prev.map((t) => (t.id === myTargetIdRef.current ? { ...t, callsign: clean } : t))
+    );
+  };
+
+  const handleRecheckClockInGps = async () => {
+    setLocationApprovedToStart(true);
+    const { status } = await Location.requestForegroundPermissionsAsync();
+    if (status !== 'granted') {
+      setGpsStatus('denied');
+      Alert.alert(
+        'Location Required',
+        'Please allow GPS access so the app can verify whether you are inside the clock-in perimeter.'
+      );
+      return;
+    }
+    try {
+      const pos = await Location.getCurrentPositionAsync({
+        accuracy: Location.Accuracy.BestForNavigation,
+      });
+      setGpsStatus('locked');
+      setLiveGpsCoords({
+        lat: pos.coords.latitude,
+        lon: pos.coords.longitude,
+      });
+    } catch {
+      Alert.alert('GPS Error', 'Could not fetch current GPS coordinates. Try again.');
+    }
+  };
+
+  const handleManualClockOut = (employeeId: string) => {
+    const now = Date.now();
+    setClockRecords((prev) => {
+      const existing = prev[employeeId];
+      if (!existing) return prev;
+      const next = {
+        ...prev,
+        [employeeId]: {
+          ...existing,
+          status: 'clocked_out' as const,
+          clockOutAt: now,
+          lastUpdatedAt: now,
+        },
+      };
+      AsyncStorage.setItem(CLOCK_IN_RECORDS_STORAGE, JSON.stringify(next)).catch(() => {});
+      return next;
+    });
+    setClockLogs((prev) => {
+      const empName = clockRecords[employeeId]?.name || employeeId;
+      const entry: ClockInLogEntry = {
+        id: `log-${now}-${Math.random().toString(36).slice(2, 6)}`,
+        employeeId,
+        employeeName: empName,
+        action: 'clock_out',
+        timestamp: now,
+        lat: liveGpsCoords?.lat ?? null,
+        lon: liveGpsCoords?.lon ?? null,
+        note: 'Clocked out manually.',
+      };
+      const next = [entry, ...prev].slice(0, 100);
+      AsyncStorage.setItem(CLOCK_IN_LOGS_STORAGE, JSON.stringify(next)).catch(() => {});
+      return next;
+    });
+  };
+
+  // Automatically evaluate GPS perimeter clock-in whenever signed-in name or live GPS updates
+  useEffect(() => {
+    const matchedEmp = matchEmployeeByName(beaconCallsign);
+    if (!matchedEmp || !liveGpsCoords) return;
+
+    const { lat, lon } = liveGpsCoords;
+    const inside = isPointInPerimeter(lat, lon);
+    const distM = distanceToPerimeterMeters(lat, lon);
+    const now = Date.now();
+
+    setClockRecords((prev) => {
+      const existing = prev[matchedEmp.id] ?? {
+        employeeId: matchedEmp.id,
+        name: matchedEmp.name,
+        status: 'off_site' as const,
+        onLocation: false,
+        clockInAt: null,
+        clockOutAt: null,
+        lastLat: null,
+        lastLon: null,
+        lastUpdatedAt: null,
+        distanceToPerimeterM: null,
+      };
+
+      const shouldAutoClockIn = inside && existing.status !== 'clocked_in';
+      const justLeftPerimeter = !inside && existing.onLocation && existing.status === 'clocked_in';
+
+      const updated: EmployeeClockRecord = {
+        ...existing,
+        onLocation: inside,
+        status: shouldAutoClockIn ? 'clocked_in' : existing.status,
+        clockInAt: shouldAutoClockIn ? now : existing.clockInAt,
+        clockOutAt: shouldAutoClockIn ? null : existing.clockOutAt,
+        lastLat: lat,
+        lastLon: lon,
+        lastUpdatedAt: now,
+        distanceToPerimeterM: distM,
+      };
+
+      const next = { ...prev, [matchedEmp.id]: updated };
+      AsyncStorage.setItem(CLOCK_IN_RECORDS_STORAGE, JSON.stringify(next)).catch(() => {});
+
+      if (shouldAutoClockIn) {
+        const entry: ClockInLogEntry = {
+          id: `log-${now}-${Math.random().toString(36).slice(2, 6)}`,
+          employeeId: matchedEmp.id,
+          employeeName: matchedEmp.name,
+          action: 'clock_in',
+          timestamp: now,
+          lat,
+          lon,
+          note: `Auto clocked in on location (${lat.toFixed(5)}, ${lon.toFixed(5)})`,
+        };
+        setClockLogs((prevLogs) => {
+          const nextLogs = [entry, ...prevLogs].slice(0, 100);
+          AsyncStorage.setItem(CLOCK_IN_LOGS_STORAGE, JSON.stringify(nextLogs)).catch(() => {});
+          return nextLogs;
+        });
+      } else if (justLeftPerimeter) {
+        const entry: ClockInLogEntry = {
+          id: `log-${now}-${Math.random().toString(36).slice(2, 6)}`,
+          employeeId: matchedEmp.id,
+          employeeName: matchedEmp.name,
+          action: 'left_perimeter',
+          timestamp: now,
+          lat,
+          lon,
+          note: `Moved outside site perimeter (${distM}m away)`,
+        };
+        setClockLogs((prevLogs) => {
+          const nextLogs = [entry, ...prevLogs].slice(0, 100);
+          AsyncStorage.setItem(CLOCK_IN_LOGS_STORAGE, JSON.stringify(nextLogs)).catch(() => {});
+          return nextLogs;
+        });
+      }
+
+      return next;
+    });
+  }, [beaconCallsign, liveGpsCoords]);
+
   const handleToggleTrackerVisibility = (tid: string) => {
     setHiddenTargetIds((prev) => {
       const nextHidden = !prev[tid];
@@ -496,6 +685,7 @@ function MainApp() {
           if (cancelled) return;
           setGpsStatus('locked');
           const { latitude, longitude, altitude, heading, speed, accuracy } = loc.coords;
+          setLiveGpsCoords({ lat: latitude, lon: longitude });
 
           // Auto-anchor the 3D building origin onto your real phone GPS on first fix
           let activeOrigin = originRef.current;
@@ -919,7 +1109,10 @@ function MainApp() {
           style={[styles.programTab, program === 'udp' && styles.programTabActive]}
           onPress={() => setProgram('udp')}
         >
-          <Text style={[styles.programTabText, program === 'udp' && styles.programTabTextActive]}>
+          <Text
+            style={[styles.programTabText, program === 'udp' && styles.programTabTextActive]}
+            numberOfLines={1}
+          >
             🛰️ SPATIAL UDP 3D
           </Text>
         </Pressable>
@@ -929,14 +1122,46 @@ function MainApp() {
         >
           <Text
             style={[styles.programTabText, program === 'hospital' && styles.programTabTextActive]}
+            numberOfLines={1}
           >
-            🏥 HOSPITAL ROOM ACCESS
+            🏥 HOSPITAL ACCESS
+          </Text>
+        </Pressable>
+        <Pressable
+          style={[styles.programTab, program === 'clockin' && styles.programTabActive]}
+          onPress={() => setProgram('clockin')}
+        >
+          <Text
+            style={[styles.programTabText, program === 'clockin' && styles.programTabTextActive]}
+            numberOfLines={1}
+          >
+            ⏱️ CLOCK-IN
           </Text>
         </Pressable>
       </View>
 
       {program === 'hospital' ? (
         <HospitalAccessApp initialLink={initialHospitalLink} standaloneMode={false} />
+      ) : program === 'clockin' ? (
+        <EmployeeClockInTab
+          signedInName={beaconCallsign}
+          gpsStatus={gpsStatus}
+          currentLat={liveGpsCoords?.lat ?? null}
+          currentLon={liveGpsCoords?.lon ?? null}
+          isOnLocation={
+            liveGpsCoords !== null && isPointInPerimeter(liveGpsCoords.lat, liveGpsCoords.lon)
+          }
+          distanceToPerimeterM={
+            liveGpsCoords !== null
+              ? distanceToPerimeterMeters(liveGpsCoords.lat, liveGpsCoords.lon)
+              : null
+          }
+          records={clockRecords}
+          logs={clockLogs}
+          onSignInNameChange={handleEmployeeSignInNameChange}
+          onRecheckGps={handleRecheckClockInGps}
+          onManualClockOut={handleManualClockOut}
+        />
       ) : (
         <>
       {/* Top Tactical HUD Bar (Stitch Design System) */}
@@ -1006,14 +1231,22 @@ function MainApp() {
             lockedTargetId={lockedTargetId}
             customGlbBase64={customGlbBase64}
             mapMode={mapMode}
+            navMode={navMode}
             googleMapsApiKey={googleMapsApiKey}
             mediaCounts={mediaCounts}
             myTargetId={myTargetId}
             onSelectTarget={handleSelectTrackerAndSolo}
+            onDeselectTarget={handleDeselectTarget}
+            onUnlockCamera={handleUnlockCamera}
             onMapStatusChange={setMapStatus}
           />
 
           {/* Floating Live Phone GPS Telemetry Overlay + 3D Map Layer Switcher */}
+          {hudCollapsed ? (
+            <Pressable style={styles.hudRestoreBtn} onPress={() => setHudCollapsed(false)}>
+              <Text style={styles.hudRestoreBtnText}>▼ SHOW HUD</Text>
+            </Pressable>
+          ) : (
           <View style={styles.gpsOverlayCard}>
             <View style={styles.gpsOverlayHeader}>
               <View style={styles.gpsTitleRow}>
@@ -1051,6 +1284,9 @@ function MainApp() {
                 )}
                 <Pressable style={styles.recenterBtn} onPress={handleRecenterOriginToPhone}>
                   <Text style={styles.recenterText}>ANCHOR</Text>
+                </Pressable>
+                <Pressable style={styles.hudHideBtn} onPress={() => setHudCollapsed(true)}>
+                  <Text style={styles.hudHideBtnText}>▲</Text>
                 </Pressable>
               </View>
             </View>
@@ -1140,8 +1376,9 @@ function MainApp() {
               </Text>
             )}
           </View>
+          )}
 
-          {/* Floating Vertical Floor-Slicer Control (Stitch Phosphor Gold Active) */}
+          {/* Floating Vertical Floor-Slicer Control + 3D Orbit / Move Toggle */}
           <View style={styles.floorBar}>
             {[null, 1, 2, 3, 4].map((fl) => {
               const selected = activeFloor === fl;
@@ -1157,17 +1394,55 @@ function MainApp() {
                 </Pressable>
               );
             })}
+            <View style={styles.floorBarDivider} />
+            <Pressable
+              style={[
+                styles.orbitToggleBtn,
+                navMode === 'orbit' && styles.orbitToggleBtnActive,
+              ]}
+              accessibilityLabel={
+                navMode === 'orbit'
+                  ? 'Switch to one-click drag move mode'
+                  : 'Switch to orbit around current location'
+              }
+              onPress={() => setNavMode((m) => (m === 'orbit' ? 'pan' : 'orbit'))}
+            >
+              <Text
+                style={[
+                  styles.orbitToggleIcon,
+                  navMode === 'orbit' && styles.orbitToggleTextActive,
+                ]}
+              >
+                ⟳
+              </Text>
+              <Text
+                style={[
+                  styles.orbitToggleLabel,
+                  navMode === 'orbit' && styles.orbitToggleTextActive,
+                ]}
+              >
+                {navMode === 'orbit' ? 'ORBIT' : 'MOVE'}
+              </Text>
+            </Pressable>
           </View>
 
-          {/* Floating Solo Banner (lets user see only the tapped tracker on 3D screen or return to all) */}
+          {/* Floating Solo Banner (lets user keep watching selected tracker with details hidden, or tap off / Show All) */}
           {soloTarget && (
             <View style={styles.soloBanner}>
               <Text style={styles.soloBannerText} numberOfLines={1}>
-                ★ SOLOING: {soloTarget.callsign}
+                ★ WATCHING: {soloTarget.callsign}
               </Text>
+              {!selectedProfileId && (
+                <Pressable
+                  style={styles.soloDetailsBtn}
+                  onPress={() => setSelectedProfileId(soloTarget.id)}
+                >
+                  <Text style={styles.soloDetailsBtnText}>DETAILS</Text>
+                </Pressable>
+              )}
               <Pressable
                 style={styles.soloExitBtn}
-                onPress={() => setSoloTargetId(null)}
+                onPress={handleDeselectTarget}
               >
                 <Text style={styles.soloExitBtnText}>SHOW ALL</Text>
               </Pressable>
@@ -1892,6 +2167,85 @@ const styles = StyleSheet.create({
   floorBtnActive: { backgroundColor: stitch.colors.primaryContainer },
   floorBtnText: { color: stitch.colors.onSurfaceVariant, fontSize: 11, fontWeight: '800' },
   floorBtnTextActive: { color: stitch.colors.onPrimaryContainer },
+  floorBarDivider: {
+    height: 1,
+    backgroundColor: stitch.colors.outlineVariant,
+    marginVertical: 2,
+  },
+  orbitToggleBtn: {
+    minWidth: 42,
+    minHeight: 44,
+    borderRadius: stitch.radius.default,
+    alignItems: 'center',
+    justifyContent: 'center',
+    backgroundColor: stitch.colors.surfaceContainer,
+    borderWidth: 1,
+    borderColor: stitch.colors.secondary,
+    paddingVertical: 3,
+  },
+  orbitToggleBtnActive: {
+    backgroundColor: stitch.colors.primaryContainer,
+    borderColor: stitch.colors.primaryContainer,
+  },
+  orbitToggleIcon: {
+    color: stitch.colors.secondary,
+    fontSize: 16,
+    fontWeight: '900',
+    lineHeight: 18,
+  },
+  orbitToggleLabel: {
+    color: stitch.colors.secondary,
+    fontSize: 8,
+    fontWeight: '900',
+    letterSpacing: 0.4,
+    marginTop: 1,
+  },
+  orbitToggleTextActive: {
+    color: stitch.colors.onPrimaryContainer,
+  },
+  hudRestoreBtn: {
+    position: 'absolute',
+    top: 12,
+    left: 12,
+    backgroundColor: 'rgba(20, 25, 35, 0.92)',
+    borderRadius: stitch.radius.full,
+    borderWidth: 1,
+    borderColor: stitch.colors.secondary,
+    paddingHorizontal: 12,
+    paddingVertical: 6,
+  },
+  hudRestoreBtnText: {
+    color: stitch.colors.secondary,
+    fontSize: 10,
+    fontWeight: '900',
+    letterSpacing: 0.5,
+  },
+  hudHideBtn: {
+    paddingHorizontal: 7,
+    paddingVertical: 4,
+    borderRadius: stitch.radius.full,
+    backgroundColor: stitch.colors.surfaceContainer,
+    borderWidth: 1,
+    borderColor: stitch.colors.outlineVariant,
+  },
+  hudHideBtnText: {
+    color: stitch.colors.onSurfaceVariant,
+    fontSize: 9,
+    fontWeight: '900',
+  },
+  soloDetailsBtn: {
+    backgroundColor: stitch.colors.surfaceContainer,
+    borderWidth: 1,
+    borderColor: stitch.colors.secondary,
+    borderRadius: stitch.radius.full,
+    paddingHorizontal: 10,
+    paddingVertical: 4,
+  },
+  soloDetailsBtnText: {
+    color: stitch.colors.secondary,
+    fontSize: 10,
+    fontWeight: '900',
+  },
 
   // Solo Mode Floating Banner
   soloBanner: {

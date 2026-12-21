@@ -11,6 +11,7 @@ import {
   View,
 } from 'react-native';
 import { pickProfileAvatarImage } from '../lib/avatarHelper';
+import { matchEmployeeByName } from '../lib/clockIn';
 import { stitch } from '../theme/stitchTokens';
 
 interface TrackerOnboardingModalProps {
@@ -71,6 +72,8 @@ export const TrackerOnboardingModal: React.FC<TrackerOnboardingModalProps> = ({
       setSubmitting(false);
     }
   };
+
+  const matchedEmployee = matchEmployeeByName(nameDraft);
 
   const initials =
     (nameDraft.trim() || initialName || 'ME')
@@ -147,16 +150,29 @@ export const TrackerOnboardingModal: React.FC<TrackerOnboardingModalProps> = ({
             </View>
 
             {/* Tracker Name Field */}
-            <Text style={styles.label}>TRACKER NAME</Text>
+            <Text style={styles.label}>EMPLOYEE / TRACKER NAME</Text>
             <TextInput
               style={styles.input}
               value={nameDraft}
               onChangeText={setNameDraft}
-              placeholder="e.g. Gino, Unit-01, Team Lead..."
+              placeholder="e.g. Gino Zappia, Ong, Danny, Captain Vram..."
               placeholderTextColor={stitch.colors.outline}
               autoFocus={Platform.OS === 'web'}
               maxLength={28}
             />
+            {matchedEmployee ? (
+              <Text
+                style={{
+                  color: stitch.colors.success,
+                  fontSize: 11,
+                  fontWeight: '700',
+                  marginTop: -10,
+                  marginBottom: 14,
+                }}
+              >
+                ✓ Matched Employee Clock-In Roster: {matchedEmployee.name} (GPS will auto clock-in on site)
+              </Text>
+            ) : null}
 
             {/* Location + Save CTA */}
             <Pressable

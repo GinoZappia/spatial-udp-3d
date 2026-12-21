@@ -9,6 +9,7 @@ import type { GeoOrigin, TargetState } from '../lib/geo';
 import { stitch } from '../theme/stitchTokens';
 
 export type Map3DMode = 'google3d' | 'osm3d' | 'cutaway';
+export type Nav3DMode = 'pan' | 'orbit';
 
 export interface Map3DStatus {
   mode: Map3DMode;
@@ -33,10 +34,13 @@ interface Scene3DProps {
   lockedTargetId: string | null;
   customGlbBase64: string | null;
   mapMode: Map3DMode;
+  navMode: Nav3DMode;
   googleMapsApiKey: string;
   mediaCounts: Record<string, number>;
   myTargetId: string | null;
   onSelectTarget?: (targetId: string) => void;
+  onDeselectTarget?: () => void;
+  onUnlockCamera?: () => void;
   onMapStatusChange?: (status: Map3DStatus) => void;
 }
 
@@ -225,7 +229,28 @@ controls.dampingFactor = 0.08;
 controls.maxPolarAngle = Math.PI * 0.49;
 controls.minDistance = 6;
 controls.maxDistance = 850;
+controls.screenSpacePanning = false;
+controls.panSpeed = 1.15;
 controls.target.set(0, 6, 0);
+
+let currentNavMode = 'pan';
+function applyNavMode(mode) {
+  currentNavMode = mode === 'orbit' ? 'orbit' : 'pan';
+  if (currentNavMode === 'orbit') {
+    controls.mouseButtons.LEFT = THREE.MOUSE.ROTATE;
+    controls.mouseButtons.RIGHT = THREE.MOUSE.PAN;
+    controls.touches.ONE = THREE.TOUCH.ROTATE;
+    controls.touches.TWO = THREE.TOUCH.DOLLY_PAN;
+    renderer.domElement.style.cursor = 'crosshair';
+  } else {
+    controls.mouseButtons.LEFT = THREE.MOUSE.PAN;
+    controls.mouseButtons.RIGHT = THREE.MOUSE.ROTATE;
+    controls.touches.ONE = THREE.TOUCH.PAN;
+    controls.touches.TWO = THREE.TOUCH.DOLLY_ROTATE;
+    renderer.domElement.style.cursor = 'grab';
+  }
+}
+applyNavMode('pan');
 
 // Natural daylight + crisp sky hemisphere lighting so satellite & 3D building textures look rich
 const hemiLight = new THREE.HemisphereLight('#DCEBFF', '#2B3A4E', 1.15);
@@ -1524,13 +1549,35 @@ function getOrCreateTargetVisual(t) {
 
 const raycaster = new THREE.Raycaster();
 const pointerDownPos = { x: 0, y: 0 };
+let pointerIsDown = false;
+let unlockedDuringPan = false;
 
 renderer.domElement.addEventListener('pointerdown', (e) => {
   pointerDownPos.x = e.clientX;
   pointerDownPos.y = e.clientY;
+  pointerIsDown = true;
+  unlockedDuringPan = false;
+  if (currentNavMode === 'pan') {
+    renderer.domElement.style.cursor = 'grabbing';
+  }
+});
+
+renderer.domElement.addEventListener('pointermove', (e) => {
+  if (!pointerIsDown || unlockedDuringPan) return;
+  if (currentNavMode === 'pan' && lockedTargetId) {
+    const dx = e.clientX - pointerDownPos.x;
+    const dy = e.clientY - pointerDownPos.y;
+    if (Math.hypot(dx, dy) > 12) {
+      unlockedDuringPan = true;
+      lockedTargetId = null;
+      postToHost({ type: 'unlockCamera' });
+    }
+  }
 });
 
 renderer.domElement.addEventListener('pointerup', (e) => {
+  pointerIsDown = false;
+  renderer.domElement.style.cursor = currentNavMode === 'orbit' ? 'crosshair' : 'grab';
   const dx = e.clientX - pointerDownPos.x;
   const dy = e.clientY - pointerDownPos.y;
   if (Math.hypot(dx, dy) > 10) return;
@@ -1552,6 +1599,8 @@ renderer.domElement.addEventListener('pointerup', (e) => {
     if (tid) {
       postToHost({ type: 'selectProfile', targetId: tid });
     }
+  } else {
+    postToHost({ type: 'deselectTarget' });
   }
 });
 
@@ -1689,6 +1738,7 @@ function handleMessage(raw) {
       lockedTargetId = msg.lockedTargetId || null;
       myTargetId = msg.myTargetId || null;
       mediaCounts = msg.mediaCounts || {};
+      if (msg.navMode) applyNavMode(msg.navMode);
       applyBuildingStyle(msg.activeFloor ?? null, Boolean(msg.xrayMode));
       updateTargets(msg.targets || []);
     } else if (msg.type === 'mapConfig') {
@@ -1805,10 +1855,13 @@ export const Scene3D: React.FC<Scene3DProps> = ({
   lockedTargetId,
   customGlbBase64,
   mapMode,
+  navMode,
   googleMapsApiKey,
   mediaCounts,
   myTargetId,
   onSelectTarget,
+  onDeselectTarget,
+  onUnlockCamera,
   onMapStatusChange,
 }) => {
   const webViewRef = useRef<WebViewHandle | null>(null);
@@ -1821,10 +1874,13 @@ export const Scene3D: React.FC<Scene3DProps> = ({
     lockedTargetId,
     customGlbBase64,
     mapMode,
+    navMode,
     googleMapsApiKey,
     mediaCounts,
     myTargetId,
     onSelectTarget,
+    onDeselectTarget,
+    onUnlockCamera,
     onMapStatusChange,
   });
   latestRef.current = {
@@ -1835,10 +1891,13 @@ export const Scene3D: React.FC<Scene3DProps> = ({
     lockedTargetId,
     customGlbBase64,
     mapMode,
+    navMode,
     googleMapsApiKey,
     mediaCounts,
     myTargetId,
     onSelectTarget,
+    onDeselectTarget,
+    onUnlockCamera,
     onMapStatusChange,
   };
   const source = useMemo(() => ({ html: SCENE_HTML }), []);
@@ -1860,6 +1919,7 @@ export const Scene3D: React.FC<Scene3DProps> = ({
       activeFloor: s.activeFloor,
       xrayMode: s.xrayMode,
       lockedTargetId: s.lockedTargetId,
+      navMode: s.navMode,
       mediaCounts: s.mediaCounts,
       myTargetId: s.myTargetId,
     });
@@ -1887,6 +1947,10 @@ export const Scene3D: React.FC<Scene3DProps> = ({
         }
       } else if (msg.type === 'selectProfile' && typeof msg.targetId === 'string') {
         latestRef.current.onSelectTarget?.(msg.targetId);
+      } else if (msg.type === 'deselectTarget') {
+        latestRef.current.onDeselectTarget?.();
+      } else if (msg.type === 'unlockCamera') {
+        latestRef.current.onUnlockCamera?.();
       } else if (msg.type === 'mapStatus') {
         latestRef.current.onMapStatusChange?.({
           mode: msg.mode,
@@ -1912,7 +1976,7 @@ export const Scene3D: React.FC<Scene3DProps> = ({
 
   useEffect(() => {
     sendState();
-  }, [targets, activeFloor, xrayMode, lockedTargetId, mediaCounts, myTargetId]);
+  }, [targets, activeFloor, xrayMode, lockedTargetId, navMode, mediaCounts, myTargetId]);
 
   useEffect(() => {
     sendMapConfig();
