@@ -18,6 +18,7 @@ export interface TargetState {
   callsign: string;
   color: string;
   avatarUrl?: string | null;
+  videoStreamUrl?: string | null;
   lat: number;
   lon: number;
   alt: number;

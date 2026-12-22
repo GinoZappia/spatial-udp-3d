@@ -675,6 +675,35 @@ export const ProfileMediaModal: React.FC<ProfileMediaModalProps> = ({
               </View>
             </View>
 
+            {/* Live Drone / Camera Video Feed (when profile streams a video URL) */}
+            {Boolean(target.videoStreamUrl) && (
+              <View style={styles.liveVideoCard}>
+                <View style={styles.galleryHeader}>
+                  <Text style={styles.sectionTitle}>● LIVE CAMERA FEED</Text>
+                  <Text style={styles.patrolCountHint}>DRONE STREAM</Text>
+                </View>
+                {Platform.OS === 'web' ? (
+                  React.createElement('img', {
+                    src: target.videoStreamUrl,
+                    alt: `${target.callsign} Live Feed`,
+                    style: {
+                      width: '100%',
+                      height: 200,
+                      objectFit: 'cover',
+                      borderRadius: 10,
+                      backgroundColor: '#090D16',
+                    },
+                  })
+                ) : (
+                  <Image
+                    source={{ uri: target.videoStreamUrl! }}
+                    style={styles.liveVideoImg}
+                    resizeMode="cover"
+                  />
+                )}
+              </View>
+            )}
+
             {/* Patrol Movement & Elevation Tracker Toggle */}
             <View
               style={[
@@ -1297,6 +1326,19 @@ const styles = StyleSheet.create({
     borderColor: stitch.colors.outlineVariant,
     padding: 12,
     gap: 10,
+  },
+  liveVideoCard: {
+    backgroundColor: stitch.colors.surface,
+    borderRadius: 12,
+    borderWidth: 1,
+    borderColor: stitch.colors.secondary,
+    padding: 10,
+  },
+  liveVideoImg: {
+    width: '100%',
+    height: 200,
+    borderRadius: 10,
+    backgroundColor: '#090D16',
   },
   patrolToggleCardActive: {
     borderColor: stitch.colors.success,

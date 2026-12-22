@@ -410,6 +410,7 @@ function MainApp() {
           heading?: number;
           speed?: number;
           pressureHpa?: number;
+          videoStreamUrl?: string | null;
           updatedAt?: number;
         };
         if (!p.id || p.id === myTargetIdRef.current) return;
@@ -429,6 +430,7 @@ function MainApp() {
             callsign: p.callsign || existing?.callsign || p.id!,
             color: existing?.color || pickTargetColor(p.id!),
             avatarUrl: p.avatarUrl ?? existing?.avatarUrl ?? null,
+            videoStreamUrl: p.videoStreamUrl ?? existing?.videoStreamUrl ?? null,
             lat: p.lat!,
             lon: p.lon!,
             alt,

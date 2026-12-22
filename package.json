@@ -36,6 +36,7 @@
     "web": "expo start --web",
     "bridge": "node bridge/udp-bridge.mjs",
     "bridge:sim": "node bridge/udp-bridge.mjs --simulate",
+    "bridge:drone": "node bridge/contixo-f28-bridge.mjs",
     "apk": "eas build -p android --profile preview",
     "typecheck": "tsc --noEmit"
   },
