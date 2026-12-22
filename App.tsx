@@ -32,9 +32,15 @@ import {
   createInitialClockRecords,
   distanceToPerimeterMeters,
   type EmployeeClockRecord,
+  haversineDistanceM,
   isPointInPerimeter,
   matchEmployeeByName,
 } from './src/lib/clockIn';
+import {
+  type ActivePatrolSession,
+  formatPatrolDistance,
+  PATROLS_STORAGE_KEY,
+} from './src/lib/patrol';
 import {
   DEFAULT_ORIGIN,
   GeoOrigin,
@@ -46,11 +52,15 @@ import {
 import {
   createTrackingSession,
   ensureDeviceIdentity,
+  fetchActiveGpsProfiles,
   fetchAllMediaCounts,
   fetchAllProfileAvatars,
+  type GpsProfileRow,
+  insertProfilePatrol,
   isSupabaseConfigured,
   logTrackPoints,
   type ProfileMediaRow,
+  type ProfilePatrolRow,
   saveSiteOrigin,
   supabase,
   uploadProfileAvatar,
@@ -115,6 +125,10 @@ function MainApp() {
   const [myAvatarUrl, setMyAvatarUrl] = useState<string | null>(null);
   const [profileAvatars, setProfileAvatars] = useState<Record<string, string>>({});
   const [localMediaByTarget, setLocalMediaByTarget] = useState<Record<string, ProfileMediaRow[]>>({});
+  const [localPatrolsByTarget, setLocalPatrolsByTarget] = useState<
+    Record<string, ProfilePatrolRow[]>
+  >({});
+  const [activePatrol, setActivePatrol] = useState<ActivePatrolSession | null>(null);
   const [hasCompletedOnboarding, setHasCompletedOnboarding] = useState(false);
   const [showOnboardingModal, setShowOnboardingModal] = useState(false);
   const [locationApprovedToStart, setLocationApprovedToStart] = useState(false);
@@ -161,6 +175,15 @@ function MainApp() {
 
   const wsRef = useRef<WebSocket | null>(null);
   const simMapRef = useRef<Map<string, TargetState>>(new Map());
+  const realtimeChannelRef = useRef<ReturnType<NonNullable<typeof supabase>['channel']> | null>(
+    null
+  );
+  const lastBroadcastMsRef = useRef(0);
+  const lastProfileDbSyncMsRef = useRef(0);
+  const myUserIdRef = useRef<string | null>(null);
+  myUserIdRef.current = myUserId;
+  const myAvatarUrlRef = useRef<string | null>(null);
+  myAvatarUrlRef.current = myAvatarUrl;
 
   // Enrich every tracker with latest avatar URL & callsign
   const enrichedTargets = useMemo(() => {
@@ -252,6 +275,13 @@ function MainApp() {
       } catch {}
 
       try {
+        const storedPatrols = await AsyncStorage.getItem(PATROLS_STORAGE_KEY);
+        if (storedPatrols) {
+          setLocalPatrolsByTarget(JSON.parse(storedPatrols) as Record<string, ProfilePatrolRow[]>);
+        }
+      } catch {}
+
+      try {
         const storedClockRecords = await AsyncStorage.getItem(CLOCK_IN_RECORDS_STORAGE);
         if (storedClockRecords) {
           const parsed = JSON.parse(storedClockRecords) as Record<string, EmployeeClockRecord>;
@@ -294,6 +324,51 @@ function MainApp() {
       setProfileAvatars((prev) => ({ ...av, ...prev }));
     }).catch(() => {});
 
+    // Merge remote logged-in user row into live 3D targets
+    const mergeRemoteProfile = (row: GpsProfileRow) => {
+      if (!row.target_id || row.target_id === myTargetIdRef.current) return;
+      if (typeof row.last_lat !== 'number' || typeof row.last_lon !== 'number') return;
+      const o = originRef.current;
+      const alt = typeof row.last_alt === 'number' ? row.last_alt : o.alt + 1.4;
+      const relAlt = Math.max(0.6, alt - o.alt);
+      const local = wgs84ToLocal3D(row.last_lat, row.last_lon, alt, o, relAlt);
+      setTargets((prev) => {
+        const existing = prev.find((t) => t.id === row.target_id);
+        const trail = existing
+          ? [...existing.trail.slice(-119), { x: local.x, y: local.y, z: local.z }]
+          : [{ x: local.x, y: local.y, z: local.z }];
+        const nextTarget: TargetState = {
+          id: row.target_id,
+          callsign: row.callsign || row.target_id,
+          color: existing?.color || pickTargetColor(row.target_id),
+          avatarUrl: row.avatar_url || existing?.avatarUrl || null,
+          lat: row.last_lat!,
+          lon: row.last_lon!,
+          alt,
+          relAlt: Number(relAlt.toFixed(2)),
+          x: local.x,
+          y: local.y,
+          z: local.z,
+          ueX: local.ueX,
+          ueY: local.ueY,
+          ueZ: local.ueZ,
+          floor: row.last_floor || local.floor,
+          heading: existing?.heading ?? 0,
+          speed: existing?.speed ?? 0,
+          source: 'udp',
+          updatedAt: new Date(row.updated_at).getTime() || Date.now(),
+          trail,
+        };
+        return [...prev.filter((t) => t.id !== row.target_id), nextTarget];
+      });
+    };
+
+    fetchActiveGpsProfiles(120)
+      .then((rows) => {
+        for (const r of rows) mergeRemoteProfile(r);
+      })
+      .catch(() => {});
+
     if (!supabase) return;
     const ch = supabase
       .channel('all-profile-media-counts')
@@ -307,15 +382,81 @@ function MainApp() {
       .on(
         'postgres_changes',
         { event: '*', schema: 'public', table: 'gps_profiles' },
-        () => {
+        (payload) => {
           fetchAllProfileAvatars().then((av) => {
             setProfileAvatars((prev) => ({ ...prev, ...av }));
           }).catch(() => {});
+          if (payload.new && typeof payload.new === 'object') {
+            mergeRemoteProfile(payload.new as GpsProfileRow);
+          }
         }
       )
       .subscribe();
+
+    const liveCh = supabase
+      .channel('live-spatial-trackers', {
+        config: { broadcast: { self: false } },
+      })
+      .on('broadcast', { event: 'telemetry' }, ({ payload }) => {
+        if (!payload || typeof payload !== 'object') return;
+        const p = payload as {
+          id?: string;
+          callsign?: string;
+          avatarUrl?: string | null;
+          lat?: number;
+          lon?: number;
+          alt?: number;
+          relAlt?: number;
+          heading?: number;
+          speed?: number;
+          pressureHpa?: number;
+          updatedAt?: number;
+        };
+        if (!p.id || p.id === myTargetIdRef.current) return;
+        if (typeof p.lat !== 'number' || typeof p.lon !== 'number') return;
+        const o = originRef.current;
+        const alt = typeof p.alt === 'number' ? p.alt : o.alt + 1.4;
+        const relAlt = typeof p.relAlt === 'number' ? p.relAlt : Math.max(0.6, alt - o.alt);
+        const local = wgs84ToLocal3D(p.lat, p.lon, alt, o, relAlt);
+        setPacketCount((c) => c + 1);
+        setTargets((prev) => {
+          const existing = prev.find((t) => t.id === p.id);
+          const trail = existing
+            ? [...existing.trail.slice(-119), { x: local.x, y: local.y, z: local.z }]
+            : [{ x: local.x, y: local.y, z: local.z }];
+          const nextTarget: TargetState = {
+            id: p.id!,
+            callsign: p.callsign || existing?.callsign || p.id!,
+            color: existing?.color || pickTargetColor(p.id!),
+            avatarUrl: p.avatarUrl ?? existing?.avatarUrl ?? null,
+            lat: p.lat!,
+            lon: p.lon!,
+            alt,
+            relAlt: Number(relAlt.toFixed(2)),
+            x: local.x,
+            y: local.y,
+            z: local.z,
+            ueX: local.ueX,
+            ueY: local.ueY,
+            ueZ: local.ueZ,
+            floor: local.floor,
+            heading: typeof p.heading === 'number' ? p.heading : existing?.heading ?? 0,
+            speed: typeof p.speed === 'number' ? p.speed : existing?.speed ?? 0,
+            pressureHpa: p.pressureHpa,
+            source: 'udp',
+            updatedAt: p.updatedAt || Date.now(),
+            trail,
+          };
+          return [...prev.filter((t) => t.id !== p.id), nextTarget];
+        });
+      })
+      .subscribe();
+    realtimeChannelRef.current = liveCh;
+
     return () => {
       supabase?.removeChannel(ch);
+      supabase?.removeChannel(liveCh);
+      realtimeChannelRef.current = null;
     };
   }, []);
 
@@ -405,6 +546,133 @@ function MainApp() {
   const handleUnlockCamera = () => {
     setLockedTargetId(null);
   };
+
+  const handleTogglePatrolTracking = async (target: TargetState) => {
+    // Stop & log patrol if currently recording this target
+    if (activePatrol && activePatrol.targetId === target.id) {
+      const endedMs = Date.now();
+      const durationSec = Math.max(1, Math.round((endedMs - activePatrol.startedAtMs) / 1000));
+      const elevationChangeM = activePatrol.lastAltM - activePatrol.startAltM;
+      const startedIso = new Date(activePatrol.startedAtMs).toISOString();
+      const endedIso = new Date(endedMs).toISOString();
+      const localId = `local-patrol-${endedMs}-${Math.random().toString(36).slice(2, 6)}`;
+
+      const localRow: ProfilePatrolRow = {
+        id: localId,
+        target_id: target.id,
+        owner_user_id: myUserIdRef.current || 'local-owner',
+        callsign: target.callsign,
+        started_at: startedIso,
+        ended_at: endedIso,
+        duration_sec: durationSec,
+        distance_m: Number(activePatrol.distanceM.toFixed(2)),
+        elevation_gain_m: Number(activePatrol.elevationGainM.toFixed(2)),
+        elevation_change_m: Number(elevationChangeM.toFixed(2)),
+        min_alt_m: Number(activePatrol.minAltM.toFixed(2)),
+        max_alt_m: Number(activePatrol.maxAltM.toFixed(2)),
+        point_count: activePatrol.pointCount,
+        start_lat: activePatrol.startLat,
+        start_lon: activePatrol.startLon,
+        end_lat: activePatrol.lastLat,
+        end_lon: activePatrol.lastLon,
+        created_at: endedIso,
+      };
+
+      setActivePatrol(null);
+
+      setLocalPatrolsByTarget((prev) => {
+        const nextList = [localRow, ...(prev[target.id] ?? [])];
+        const nextMap = { ...prev, [target.id]: nextList };
+        AsyncStorage.setItem(PATROLS_STORAGE_KEY, JSON.stringify(nextMap)).catch(() => {});
+        return nextMap;
+      });
+
+      if (isSupabaseConfigured && myUserIdRef.current) {
+        const { data: savedRow } = await insertProfilePatrol({
+          targetId: target.id,
+          ownerUserId: myUserIdRef.current,
+          callsign: target.callsign,
+          startedAt: startedIso,
+          endedAt: endedIso,
+          durationSec,
+          distanceM: activePatrol.distanceM,
+          elevationGainM: activePatrol.elevationGainM,
+          elevationChangeM,
+          minAltM: activePatrol.minAltM,
+          maxAltM: activePatrol.maxAltM,
+          pointCount: activePatrol.pointCount,
+          startLat: activePatrol.startLat,
+          startLon: activePatrol.startLon,
+          endLat: activePatrol.lastLat,
+          endLon: activePatrol.lastLon,
+        });
+        if (savedRow) {
+          setLocalPatrolsByTarget((prev) => {
+            const nextList = (prev[target.id] ?? []).map((p) => (p.id === localId ? savedRow : p));
+            const nextMap = { ...prev, [target.id]: nextList };
+            AsyncStorage.setItem(PATROLS_STORAGE_KEY, JSON.stringify(nextMap)).catch(() => {});
+            return nextMap;
+          });
+        }
+      }
+      return;
+    }
+
+    // Start new patrol session for this profile
+    setActivePatrol({
+      targetId: target.id,
+      callsign: target.callsign,
+      startedAtMs: Date.now(),
+      distanceM: 0,
+      elevationGainM: 0,
+      startAltM: target.alt,
+      minAltM: target.alt,
+      maxAltM: target.alt,
+      lastLat: target.lat,
+      lastLon: target.lon,
+      lastAltM: target.alt,
+      startLat: target.lat,
+      startLon: target.lon,
+      pointCount: 1,
+    });
+  };
+
+  // Accumulate live movement distance & elevation while a patrol is active
+  useEffect(() => {
+    if (!activePatrol) return;
+    const tracked = enrichedTargets.find((t) => t.id === activePatrol.targetId);
+    if (!tracked) return;
+
+    const hDist = haversineDistanceM(
+      activePatrol.lastLat,
+      activePatrol.lastLon,
+      tracked.lat,
+      tracked.lon
+    );
+    const dAlt = tracked.alt - activePatrol.lastAltM;
+    const movedHoriz = hDist >= 0.4 && hDist <= 500;
+    const movedVert = Math.abs(dAlt) >= 0.25 && Math.abs(dAlt) <= 50;
+
+    if (!movedHoriz && !movedVert) return;
+
+    const stepDist = movedHoriz ? Math.hypot(hDist, movedVert ? dAlt : 0) : Math.abs(dAlt);
+    const gainDelta = dAlt > 0.25 && dAlt <= 50 ? dAlt : 0;
+
+    setActivePatrol((prev) => {
+      if (!prev || prev.targetId !== tracked.id) return prev;
+      return {
+        ...prev,
+        distanceM: prev.distanceM + stepDist,
+        elevationGainM: prev.elevationGainM + gainDelta,
+        minAltM: Math.min(prev.minAltM, tracked.alt),
+        maxAltM: Math.max(prev.maxAltM, tracked.alt),
+        lastLat: tracked.lat,
+        lastLon: tracked.lon,
+        lastAltM: tracked.alt,
+        pointCount: prev.pointCount + 1,
+      };
+    });
+  }, [enrichedTargets, activePatrol?.targetId]);
 
   const handleEmployeeSignInNameChange = (name: string) => {
     const clean = name.trim() || 'MY-PHONE';
@@ -736,6 +1004,40 @@ function MainApp() {
             activeOrigin,
             payload.relAlt
           );
+
+          // Broadcast live GPS/elevation/3D position to all other logged-in users via Supabase Realtime
+          const nowMs = Date.now();
+          if (realtimeChannelRef.current && nowMs - lastBroadcastMsRef.current >= 500) {
+            lastBroadcastMsRef.current = nowMs;
+            realtimeChannelRef.current
+              .send({
+                type: 'broadcast',
+                event: 'telemetry',
+                payload: {
+                  ...payload,
+                  avatarUrl: myAvatarUrlRef.current,
+                  updatedAt: nowMs,
+                },
+              })
+              .catch(() => {});
+          }
+          if (
+            isSupabaseConfigured &&
+            myUserIdRef.current &&
+            nowMs - lastProfileDbSyncMsRef.current >= 2500
+          ) {
+            lastProfileDbSyncMsRef.current = nowMs;
+            upsertOwnGpsProfile({
+              targetId: ownId,
+              ownerUserId: myUserIdRef.current,
+              callsign: payload.callsign,
+              avatarUrl: myAvatarUrlRef.current ?? undefined,
+              lat: latitude,
+              lon: longitude,
+              alt: payload.alt,
+              floor: local.floor,
+            }).catch(() => {});
+          }
 
           setTargets((prev) => {
             const existing = prev.find((t) => t.id === ownId);
@@ -1326,53 +1628,69 @@ function MainApp() {
               </Pressable>
             )}
 
-            {primaryPhoneTarget ? (
-              <View style={styles.gpsGrid}>
-                <View style={styles.gpsCell}>
-                  <Text style={styles.gpsKey}>LAT / LON</Text>
-                  <Text style={styles.gpsVal}>
-                    {primaryPhoneTarget.lat.toFixed(6)}, {primaryPhoneTarget.lon.toFixed(6)}
+            {enrichedTargets.length > 0 ? (
+              <View style={styles.liveUsersWrap}>
+                <View style={styles.liveUsersHeader}>
+                  <Text style={styles.gpsKey}>
+                    LIVE STREAMING USERS ({enrichedTargets.length}) · GPS · ELEV · 3D POS
                   </Text>
+                  {activePatrol && (
+                    <Text style={styles.patrolHudBadge}>
+                      ● PATROL {formatPatrolDistance(activePatrol.distanceM)}
+                    </Text>
+                  )}
                 </View>
-                <View style={styles.gpsMiniRow}>
-                  <View style={styles.gpsMiniCell}>
-                    <Text style={styles.gpsKey}>ALT / FLR</Text>
-                    <Text style={styles.gpsValGold}>
-                      {primaryPhoneTarget.alt.toFixed(1)}m · F{primaryPhoneTarget.floor}
-                    </Text>
-                  </View>
-                  <View style={styles.gpsMiniCell}>
-                    <Text style={styles.gpsKey}>BARO / HDG</Text>
-                    <Text style={styles.gpsValCyan}>
-                      {primaryPhoneTarget.pressureHpa
-                        ? `${primaryPhoneTarget.pressureHpa.toFixed(1)}hPa`
-                        : baroPressure
-                          ? `${baroPressure.toFixed(1)}hPa`
-                          : 'GPS'}{' '}
-                      · {Math.round(primaryPhoneTarget.heading)}°
-                    </Text>
-                  </View>
-                </View>
-                <View style={styles.gpsMiniRow}>
-                  <View style={styles.gpsMiniCell}>
-                    <Text style={styles.gpsKey}>LOCAL 3D (m)</Text>
-                    <Text style={styles.gpsVal}>
-                      X {primaryPhoneTarget.x.toFixed(1)} · Y {primaryPhoneTarget.y.toFixed(1)} · Z{' '}
-                      {primaryPhoneTarget.z.toFixed(1)}
-                    </Text>
-                  </View>
-                  <View style={styles.gpsMiniCell}>
-                    <Text style={styles.gpsKey}>UNREAL (cm)</Text>
-                    <Text style={styles.gpsValCyan}>
-                      {Math.round(primaryPhoneTarget.ueX)}, {Math.round(primaryPhoneTarget.ueY)},{' '}
-                      {Math.round(primaryPhoneTarget.ueZ)}
-                    </Text>
-                  </View>
-                </View>
+                <ScrollView
+                  style={styles.liveUsersScroll}
+                  nestedScrollEnabled
+                  showsVerticalScrollIndicator={false}
+                >
+                  {enrichedTargets.map((u) => {
+                    const isMe = u.id === myTargetId;
+                    const isPatrolling = activePatrol?.targetId === u.id;
+                    return (
+                      <Pressable
+                        key={u.id}
+                        style={[
+                          styles.liveUserRow,
+                          isMe && styles.liveUserRowMe,
+                          isPatrolling && styles.liveUserRowPatrol,
+                        ]}
+                        onPress={() => handleSelectTrackerAndSolo(u.id)}
+                      >
+                        <View style={styles.liveUserTop}>
+                          <View style={styles.liveUserNameWrap}>
+                            <View style={[styles.statusDot, { backgroundColor: u.color }]} />
+                            <Text style={styles.liveUserName} numberOfLines={1}>
+                              {u.callsign}
+                            </Text>
+                            {isMe && (
+                              <View style={styles.ownPill}>
+                                <Text style={styles.ownPillText}>YOU</Text>
+                              </View>
+                            )}
+                            {isPatrolling && (
+                              <View style={styles.patrolMiniPill}>
+                                <Text style={styles.patrolMiniPillText}>PATROL</Text>
+                              </View>
+                            )}
+                          </View>
+                          <Text style={styles.liveUserElev}>
+                            F{u.floor} · {u.alt.toFixed(1)}m
+                          </Text>
+                        </View>
+                        <Text style={styles.liveUserTelemetry} numberOfLines={1}>
+                          GPS {u.lat.toFixed(5)}, {u.lon.toFixed(5)} · 3D ({u.x.toFixed(1)},{' '}
+                          {u.y.toFixed(1)}, {u.z.toFixed(1)})
+                        </Text>
+                      </Pressable>
+                    );
+                  })}
+                </ScrollView>
               </View>
             ) : (
               <Text style={styles.gpsEmpty}>
-                Waiting for GPS fix or SensaGram UDP packets on port 8080...
+                Waiting for GPS fix or live streaming users...
               </Text>
             )}
           </View>
@@ -1825,9 +2143,22 @@ function MainApp() {
         localMediaItems={
           selectedProfileTarget ? localMediaByTarget[selectedProfileTarget.id] ?? [] : []
         }
+        localPatrolItems={
+          selectedProfileTarget ? localPatrolsByTarget[selectedProfileTarget.id] ?? [] : []
+        }
+        activePatrol={activePatrol}
         onClose={() => setSelectedProfileId(null)}
         onToggleLock={(tid) => setLockedTargetId((prev) => (prev === tid ? null : tid))}
         onToggleSolo={(tid) => setSoloTargetId((prev) => (prev === tid ? null : tid))}
+        onTogglePatrolTracking={handleTogglePatrolTracking}
+        onLocalPatrolDeleted={(tid, patrolId) => {
+          setLocalPatrolsByTarget((prev) => {
+            const nextList = (prev[tid] ?? []).filter((p) => p.id !== patrolId);
+            const nextMap = { ...prev, [tid]: nextList };
+            AsyncStorage.setItem(PATROLS_STORAGE_KEY, JSON.stringify(nextMap)).catch(() => {});
+            return nextMap;
+          });
+        }}
         onCallsignUpdated={(next) => {
           setBeaconCallsign(next);
           persistLocalTrackerProfile(next, myAvatarUrl);
@@ -2142,6 +2473,80 @@ const styles = StyleSheet.create({
     fontWeight: '700',
     fontFamily: 'monospace',
     marginTop: 1,
+  },
+  liveUsersWrap: {
+    gap: 5,
+  },
+  liveUsersHeader: {
+    flexDirection: 'row',
+    justifyContent: 'space-between',
+    alignItems: 'center',
+  },
+  patrolHudBadge: {
+    color: stitch.colors.success,
+    fontSize: 9,
+    fontWeight: '900',
+    fontFamily: 'monospace',
+  },
+  liveUsersScroll: {
+    maxHeight: 158,
+  },
+  liveUserRow: {
+    backgroundColor: stitch.colors.surfaceLowest,
+    borderRadius: stitch.radius.default,
+    paddingHorizontal: 8,
+    paddingVertical: 5,
+    borderWidth: 1,
+    borderColor: '#1E2534',
+    marginBottom: 4,
+  },
+  liveUserRowMe: {
+    borderColor: 'rgba(250, 204, 21, 0.5)',
+  },
+  liveUserRowPatrol: {
+    borderColor: stitch.colors.success,
+    backgroundColor: 'rgba(20, 83, 45, 0.22)',
+  },
+  liveUserTop: {
+    flexDirection: 'row',
+    justifyContent: 'space-between',
+    alignItems: 'center',
+    gap: 6,
+  },
+  liveUserNameWrap: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 5,
+    flex: 1,
+  },
+  liveUserName: {
+    color: stitch.colors.onSurface,
+    fontSize: 11,
+    fontWeight: '800',
+    flexShrink: 1,
+  },
+  liveUserElev: {
+    color: stitch.colors.primaryContainer,
+    fontSize: 10,
+    fontWeight: '800',
+    fontFamily: 'monospace',
+  },
+  liveUserTelemetry: {
+    color: stitch.colors.secondary,
+    fontSize: 10,
+    fontFamily: 'monospace',
+    marginTop: 2,
+  },
+  patrolMiniPill: {
+    backgroundColor: stitch.colors.successContainer,
+    borderRadius: 4,
+    paddingHorizontal: 4,
+    paddingVertical: 1,
+  },
+  patrolMiniPillText: {
+    color: stitch.colors.onSuccessContainer,
+    fontSize: 8,
+    fontWeight: '900',
   },
   gpsEmpty: { color: stitch.colors.onSurfaceVariant, fontSize: 11, fontFamily: 'monospace' },
 

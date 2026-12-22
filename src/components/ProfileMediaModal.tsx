@@ -9,6 +9,7 @@ import {
   Pressable,
   ScrollView,
   StyleSheet,
+  Switch,
   Text,
   TextInput,
   View,
@@ -19,16 +20,25 @@ import type { TargetState } from '../lib/geo';
 import {
   claimUnownedGpsProfile,
   deleteProfileMediaItem,
+  deleteProfilePatrol,
   fetchGpsProfile,
   fetchProfileMedia,
+  fetchProfilePatrols,
   type GpsProfileRow,
   isSupabaseConfigured,
   type ProfileMediaRow,
+  type ProfilePatrolRow,
   supabase,
   uploadProfileAvatar,
   uploadProfileMediaItem,
   upsertOwnGpsProfile,
 } from '../lib/supabase';
+import {
+  type ActivePatrolSession,
+  formatPatrolDistance,
+  formatPatrolDuration,
+  formatPatrolElevation,
+} from '../lib/patrol';
 import { pickProfileAvatarImage } from '../lib/avatarHelper';
 import { stitch } from '../theme/stitchTokens';
 
@@ -42,9 +52,13 @@ interface ProfileMediaModalProps {
   isSolo: boolean;
   avatarUrl?: string | null;
   localMediaItems?: ProfileMediaRow[];
+  localPatrolItems?: ProfilePatrolRow[];
+  activePatrol?: ActivePatrolSession | null;
   onClose: () => void;
   onToggleLock: (targetId: string) => void;
   onToggleSolo: (targetId: string) => void;
+  onTogglePatrolTracking?: (target: TargetState) => void;
+  onLocalPatrolDeleted?: (targetId: string, patrolId: string) => void;
   onCallsignUpdated?: (newCallsign: string) => void;
   onAvatarUpdated?: (targetId: string, newAvatarUrl: string) => void;
   onMediaCountChanged?: (targetId: string, count: number) => void;
@@ -83,9 +97,13 @@ export const ProfileMediaModal: React.FC<ProfileMediaModalProps> = ({
   isSolo,
   avatarUrl,
   localMediaItems = [],
+  localPatrolItems = [],
+  activePatrol = null,
   onClose,
   onToggleLock,
   onToggleSolo,
+  onTogglePatrolTracking,
+  onLocalPatrolDeleted,
   onCallsignUpdated,
   onAvatarUpdated,
   onMediaCountChanged,
@@ -95,6 +113,8 @@ export const ProfileMediaModal: React.FC<ProfileMediaModalProps> = ({
 }) => {
   const [profile, setProfile] = useState<GpsProfileRow | null>(null);
   const [media, setMedia] = useState<ProfileMediaRow[]>([]);
+  const [patrols, setPatrols] = useState<ProfilePatrolRow[]>([]);
+  const [nowTick, setNowTick] = useState(() => Date.now());
   const [loading, setLoading] = useState(false);
   const [uploading, setUploading] = useState(false);
   const [uploadProgress, setUploadProgress] = useState('');
@@ -120,19 +140,22 @@ export const ProfileMediaModal: React.FC<ProfileMediaModalProps> = ({
     if (!target) {
       setProfile(null);
       setMedia([]);
+      setPatrols([]);
       return;
     }
     if (!isSupabaseConfigured) {
       setProfile(null);
       setMedia(localMediaItems);
+      setPatrols(localPatrolItems);
       onMediaCountChanged?.(target.id, localMediaItems.length);
       return;
     }
     setLoading(true);
     try {
-      const [profRes, mediaRes] = await Promise.all([
+      const [profRes, mediaRes, patrolRes] = await Promise.all([
         fetchGpsProfile(target.id),
         fetchProfileMedia(target.id),
+        fetchProfilePatrols(target.id),
       ]);
       setProfile(profRes.data);
       const merged =
@@ -140,6 +163,19 @@ export const ProfileMediaModal: React.FC<ProfileMediaModalProps> = ({
           ? mediaRes.data
           : localMediaItems;
       setMedia(merged);
+
+      const seenPatrolIds = new Set<string>();
+      const mergedPatrols: ProfilePatrolRow[] = [];
+      for (const p of [...localPatrolItems, ...patrolRes.data]) {
+        if (seenPatrolIds.has(p.id)) continue;
+        seenPatrolIds.add(p.id);
+        mergedPatrols.push(p);
+      }
+      mergedPatrols.sort(
+        (a, b) => new Date(b.created_at).getTime() - new Date(a.created_at).getTime()
+      );
+      setPatrols(mergedPatrols);
+
       setBioDraft(profRes.data?.bio ?? '');
       setCallsignDraft(profRes.data?.callsign ?? target.callsign);
       if (profRes.data?.avatar_url) {
@@ -149,7 +185,18 @@ export const ProfileMediaModal: React.FC<ProfileMediaModalProps> = ({
     } finally {
       setLoading(false);
     }
-  }, [target?.id, localMediaItems]);
+  }, [target?.id, localMediaItems, localPatrolItems]);
+
+  const isTrackingThisTarget = Boolean(
+    target && activePatrol && activePatrol.targetId === target.id
+  );
+
+  useEffect(() => {
+    if (!visible || !isTrackingThisTarget) return;
+    setNowTick(Date.now());
+    const id = setInterval(() => setNowTick(Date.now()), 1000);
+    return () => clearInterval(id);
+  }, [visible, isTrackingThisTarget]);
 
   useEffect(() => {
     if (!visible || !target) return;
@@ -170,6 +217,18 @@ export const ProfileMediaModal: React.FC<ProfileMediaModalProps> = ({
           event: '*',
           schema: 'public',
           table: 'profile_media',
+          filter: `target_id=eq.${target.id}`,
+        },
+        () => {
+          loadData();
+        }
+      )
+      .on(
+        'postgres_changes',
+        {
+          event: '*',
+          schema: 'public',
+          table: 'profile_patrols',
           filter: `target_id=eq.${target.id}`,
         },
         () => {
@@ -480,6 +539,26 @@ export const ProfileMediaModal: React.FC<ProfileMediaModalProps> = ({
     ]);
   };
 
+  const handleDeletePatrol = async (patrol: ProfilePatrolRow) => {
+    const runDelete = async () => {
+      onLocalPatrolDeleted?.(patrol.target_id, patrol.id);
+      setPatrols((prev) => prev.filter((p) => p.id !== patrol.id));
+      if (isSupabaseConfigured && !patrol.id.startsWith('local-patrol-')) {
+        await deleteProfilePatrol(patrol.id);
+      }
+    };
+    if (Platform.OS === 'web') {
+      if (window.confirm('Delete this logged patrol?')) {
+        runDelete();
+      }
+      return;
+    }
+    Alert.alert('Delete Patrol', 'Delete this logged patrol?', [
+      { text: 'Cancel', style: 'cancel' },
+      { text: 'Delete', style: 'destructive', onPress: runDelete },
+    ]);
+  };
+
   if (!target) return null;
 
   const activeLightboxItem =
@@ -583,17 +662,76 @@ export const ProfileMediaModal: React.FC<ProfileMediaModalProps> = ({
                 </Text>
               </View>
               <View style={styles.telemetryCell}>
-                <Text style={styles.telKey}>FLOOR / ALT</Text>
+                <Text style={styles.telKey}>FLOOR / ELEV</Text>
                 <Text style={styles.telValGold}>
                   F{target.floor} · {target.alt.toFixed(1)}m
                 </Text>
               </View>
               <View style={styles.telemetryCell}>
-                <Text style={styles.telKey}>HDG / SPD</Text>
+                <Text style={styles.telKey}>3D POS (m)</Text>
                 <Text style={styles.telValCyan}>
-                  {Math.round(target.heading)}° · {target.speed.toFixed(1)}m/s
+                  {target.x.toFixed(1)}, {target.y.toFixed(1)}, {target.z.toFixed(1)}
                 </Text>
               </View>
+            </View>
+
+            {/* Patrol Movement & Elevation Tracker Toggle */}
+            <View
+              style={[
+                styles.patrolToggleCard,
+                isTrackingThisTarget && styles.patrolToggleCardActive,
+              ]}
+            >
+              <View style={styles.patrolToggleHeader}>
+                <View style={{ flex: 1 }}>
+                  <View style={styles.titleRow}>
+                    <Text style={styles.patrolToggleTitle}>
+                      {isTrackingThisTarget
+                        ? '● RECORDING PATROL'
+                        : 'PATROL MOVEMENT & ELEVATION TRACKER'}
+                    </Text>
+                  </View>
+                  <Text style={styles.patrolToggleSub}>
+                    {isTrackingThisTarget
+                      ? 'Turn OFF when done to log total time, distance & elevation as a new Patrol.'
+                      : 'Toggle ON to track movement distance, elevation & total time.'}
+                  </Text>
+                </View>
+                <Switch
+                  value={isTrackingThisTarget}
+                  onValueChange={() => onTogglePatrolTracking?.(target)}
+                  trackColor={{
+                    false: stitch.colors.surfaceHigh,
+                    true: stitch.colors.success,
+                  }}
+                />
+              </View>
+
+              {isTrackingThisTarget && activePatrol && (
+                <View style={styles.patrolLiveRow}>
+                  <View style={styles.patrolLiveCell}>
+                    <Text style={styles.telKey}>ELAPSED TIME</Text>
+                    <Text style={styles.telValGold}>
+                      {formatPatrolDuration((nowTick - activePatrol.startedAtMs) / 1000)}
+                    </Text>
+                  </View>
+                  <View style={styles.patrolLiveCell}>
+                    <Text style={styles.telKey}>DISTANCE</Text>
+                    <Text style={styles.telValCyan}>
+                      {formatPatrolDistance(activePatrol.distanceM)}
+                    </Text>
+                  </View>
+                  <View style={styles.patrolLiveCell}>
+                    <Text style={styles.telKey}>ELEVATION</Text>
+                    <Text style={styles.telVal}>
+                      {formatPatrolElevation(
+                        activePatrol.elevationGainM,
+                        activePatrol.lastAltM - activePatrol.startAltM
+                      )}
+                    </Text>
+                  </View>
+                </View>
+              )}
             </View>
 
             {/* Anonymous Auth Setup Notice (only if disabled in Supabase Dashboard) */}
@@ -699,54 +837,133 @@ export const ProfileMediaModal: React.FC<ProfileMediaModalProps> = ({
               </View>
             )}
 
-            {/* Media Series Gallery */}
-            <View style={styles.galleryHeader}>
-              <Text style={styles.sectionTitle}>
-                FIELD PHOTOS &amp; VIDEOS ({media.length})
-              </Text>
-              <Pressable onPress={loadData}>
-                <Text style={styles.refreshLink}>REFRESH</Text>
-              </Pressable>
-            </View>
-
-            {loading ? (
-              <View style={styles.centerBox}>
-                <ActivityIndicator color={stitch.colors.primaryContainer} />
-                <Text style={styles.emptyText}>Loading GPS profile media...</Text>
-              </View>
-            ) : media.length === 0 ? (
-              <View style={styles.centerBox}>
-                <Text style={styles.emptyText}>
-                  {isOwner
-                    ? 'No photos or videos uploaded yet. Tap "+ UPLOAD PHOTOS / VIDEOS" above to add a series.'
-                    : 'No photos or videos have been uploaded to this GPS profile yet.'}
-                </Text>
-              </View>
-            ) : (
-              <View style={styles.grid}>
-                {media.map((item, idx) => (
-                  <Pressable
-                    key={item.id}
-                    style={styles.gridTile}
-                    onPress={() => setLightboxIdx(idx)}
-                  >
-                    {item.media_type === 'photo' ? (
-                      <Image source={{ uri: item.public_url }} style={styles.thumbImg} />
-                    ) : (
-                      <View style={styles.videoThumb}>
-                        <Text style={styles.videoPlayIcon}>▶</Text>
-                        <Text style={styles.videoLabel}>VIDEO</Text>
-                      </View>
-                    )}
-                    <View style={styles.tileBadge}>
-                      <Text style={styles.tileBadgeText}>
-                        {item.captured_floor ? `F${item.captured_floor}` : item.media_type === 'video' ? 'VID' : 'IMG'}
-                      </Text>
-                    </View>
+            {/* Side-by-Side Columns: Photos & Videos alongside Patrols */}
+            <View style={styles.columnsWrap}>
+              {/* Column 1: Photos & Videos */}
+              <View style={styles.columnBox}>
+                <View style={styles.galleryHeader}>
+                  <Text style={styles.sectionTitle}>
+                    PHOTOS &amp; VIDEOS ({media.length})
+                  </Text>
+                  <Pressable onPress={loadData}>
+                    <Text style={styles.refreshLink}>REFRESH</Text>
                   </Pressable>
-                ))}
+                </View>
+
+                {loading ? (
+                  <View style={styles.centerBox}>
+                    <ActivityIndicator color={stitch.colors.primaryContainer} />
+                    <Text style={styles.emptyText}>Loading media...</Text>
+                  </View>
+                ) : media.length === 0 ? (
+                  <View style={styles.centerBox}>
+                    <Text style={styles.emptyText}>
+                      {isOwner
+                        ? 'No photos or videos uploaded yet. Tap "+ UPLOAD PHOTOS / VIDEOS" above.'
+                        : 'No photos or videos uploaded to this profile yet.'}
+                    </Text>
+                  </View>
+                ) : (
+                  <View style={styles.grid}>
+                    {media.map((item, idx) => (
+                      <Pressable
+                        key={item.id}
+                        style={styles.gridTile}
+                        onPress={() => setLightboxIdx(idx)}
+                      >
+                        {item.media_type === 'photo' ? (
+                          <Image source={{ uri: item.public_url }} style={styles.thumbImg} />
+                        ) : (
+                          <View style={styles.videoThumb}>
+                            <Text style={styles.videoPlayIcon}>▶</Text>
+                            <Text style={styles.videoLabel}>VIDEO</Text>
+                          </View>
+                        )}
+                        <View style={styles.tileBadge}>
+                          <Text style={styles.tileBadgeText}>
+                            {item.captured_floor
+                              ? `F${item.captured_floor}`
+                              : item.media_type === 'video'
+                                ? 'VID'
+                                : 'IMG'}
+                          </Text>
+                        </View>
+                      </Pressable>
+                    ))}
+                  </View>
+                )}
               </View>
-            )}
+
+              {/* Column 2: Logged Patrols */}
+              <View style={styles.columnBox}>
+                <View style={styles.galleryHeader}>
+                  <Text style={styles.sectionTitle}>
+                    PATROLS ({patrols.length})
+                  </Text>
+                  <Text style={styles.patrolCountHint}>TIME · DIST · ELEV</Text>
+                </View>
+
+                {patrols.length === 0 ? (
+                  <View style={styles.centerBox}>
+                    <Text style={styles.emptyText}>
+                      No patrols logged yet. Flip the Patrol Tracker toggle above ON while moving,
+                      then turn it OFF to save a patrol.
+                    </Text>
+                  </View>
+                ) : (
+                  <View style={styles.patrolList}>
+                    {patrols.map((p, idx) => (
+                      <View key={p.id} style={styles.patrolCard}>
+                        <View style={styles.patrolCardTop}>
+                          <Text style={styles.patrolCardTitle}>
+                            Patrol #{patrols.length - idx}
+                          </Text>
+                          <View style={styles.patrolCardTopRight}>
+                            <Text style={styles.patrolCardDate}>
+                              {new Date(p.ended_at || p.created_at).toLocaleTimeString([], {
+                                hour: '2-digit',
+                                minute: '2-digit',
+                              })}
+                            </Text>
+                            {isOwner && (
+                              <Pressable
+                                style={styles.patrolDeleteBtn}
+                                onPress={() => handleDeletePatrol(p)}
+                              >
+                                <Text style={styles.patrolDeleteText}>✕</Text>
+                              </Pressable>
+                            )}
+                          </View>
+                        </View>
+                        <View style={styles.patrolStatsRow}>
+                          <View style={styles.patrolStatCell}>
+                            <Text style={styles.telKey}>TIME</Text>
+                            <Text style={styles.telValGold}>
+                              {formatPatrolDuration(p.duration_sec)}
+                            </Text>
+                          </View>
+                          <View style={styles.patrolStatCell}>
+                            <Text style={styles.telKey}>DISTANCE</Text>
+                            <Text style={styles.telValCyan}>
+                              {formatPatrolDistance(p.distance_m)}
+                            </Text>
+                          </View>
+                        </View>
+                        <View style={styles.patrolElevRow}>
+                          <Text style={styles.telKey}>ELEVATION: </Text>
+                          <Text style={styles.patrolElevVal}>
+                            {formatPatrolElevation(p.elevation_gain_m, p.elevation_change_m)}
+                            {p.min_alt_m !== null && p.max_alt_m !== null
+                              ? ` (${p.min_alt_m.toFixed(1)}m–${p.max_alt_m.toFixed(1)}m)`
+                              : ''}
+                          </Text>
+                        </View>
+                      </View>
+                    ))}
+                  </View>
+                )}
+              </View>
+            </View>
           </ScrollView>
         </View>
       </View>
@@ -1069,8 +1286,135 @@ const styles = StyleSheet.create({
     alignItems: 'center',
     justifyContent: 'space-between',
     marginTop: 4,
+    marginBottom: 8,
   },
   refreshLink: { color: stitch.colors.primaryContainer, fontSize: 11, fontWeight: '800' },
+
+  patrolToggleCard: {
+    backgroundColor: stitch.colors.surface,
+    borderRadius: 12,
+    borderWidth: 1,
+    borderColor: stitch.colors.outlineVariant,
+    padding: 12,
+    gap: 10,
+  },
+  patrolToggleCardActive: {
+    borderColor: stitch.colors.success,
+    backgroundColor: 'rgba(20, 83, 45, 0.22)',
+  },
+  patrolToggleHeader: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    gap: 10,
+  },
+  patrolToggleTitle: {
+    color: stitch.colors.primaryContainer,
+    fontSize: 11,
+    fontWeight: '900',
+    letterSpacing: 0.6,
+  },
+  patrolToggleSub: {
+    color: stitch.colors.onSurfaceVariant,
+    fontSize: 11,
+    marginTop: 3,
+    lineHeight: 16,
+  },
+  patrolLiveRow: {
+    flexDirection: 'row',
+    gap: 8,
+    borderTopWidth: 1,
+    borderTopColor: 'rgba(255,255,255,0.08)',
+    paddingTop: 8,
+  },
+  patrolLiveCell: {
+    flex: 1,
+    backgroundColor: stitch.colors.surfaceLowest,
+    borderRadius: 8,
+    padding: 7,
+    borderWidth: 1,
+    borderColor: stitch.colors.outlineVariant,
+  },
+  columnsWrap: {
+    flexDirection: 'row',
+    flexWrap: 'wrap',
+    gap: 12,
+    alignItems: 'flex-start',
+  },
+  columnBox: {
+    flex: 1,
+    minWidth: 250,
+  },
+  patrolCountHint: {
+    color: stitch.colors.outline,
+    fontSize: 9,
+    fontWeight: '800',
+    letterSpacing: 0.5,
+  },
+  patrolList: {
+    gap: 8,
+  },
+  patrolCard: {
+    backgroundColor: stitch.colors.surface,
+    borderRadius: 10,
+    borderWidth: 1,
+    borderColor: stitch.colors.outlineVariant,
+    padding: 10,
+    gap: 6,
+  },
+  patrolCardTop: {
+    flexDirection: 'row',
+    justifyContent: 'space-between',
+    alignItems: 'center',
+  },
+  patrolCardTopRight: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 8,
+  },
+  patrolCardTitle: {
+    color: stitch.colors.onSurface,
+    fontSize: 12,
+    fontWeight: '800',
+  },
+  patrolCardDate: {
+    color: stitch.colors.outline,
+    fontSize: 10,
+    fontFamily: 'monospace',
+  },
+  patrolDeleteBtn: {
+    paddingHorizontal: 5,
+    paddingVertical: 1,
+    borderRadius: 4,
+    backgroundColor: 'rgba(239, 68, 68, 0.16)',
+  },
+  patrolDeleteText: {
+    color: '#FCA5A5',
+    fontSize: 10,
+    fontWeight: '800',
+  },
+  patrolStatsRow: {
+    flexDirection: 'row',
+    gap: 8,
+  },
+  patrolStatCell: {
+    flex: 1,
+    backgroundColor: stitch.colors.surfaceLowest,
+    borderRadius: 6,
+    padding: 6,
+    borderWidth: 1,
+    borderColor: '#1E2534',
+  },
+  patrolElevRow: {
+    flexDirection: 'row',
+    flexWrap: 'wrap',
+    alignItems: 'center',
+  },
+  patrolElevVal: {
+    color: stitch.colors.onSurface,
+    fontSize: 10,
+    fontFamily: 'monospace',
+  },
 
   centerBox: {
     backgroundColor: stitch.colors.surface,

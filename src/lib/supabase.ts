@@ -3,8 +3,11 @@ import AsyncStorage from '@react-native-async-storage/async-storage';
 import { createClient, SupabaseClient } from '@supabase/supabase-js';
 import type { GeoOrigin, TargetState } from './geo';
 
-const SUPABASE_URL = process.env.EXPO_PUBLIC_SUPABASE_URL ?? '';
-const SUPABASE_ANON_KEY = process.env.EXPO_PUBLIC_SUPABASE_ANON_KEY ?? '';
+const SUPABASE_URL =
+  process.env.EXPO_PUBLIC_SUPABASE_URL || 'https://bwfoveqhywwphbyqahgh.supabase.co';
+const SUPABASE_ANON_KEY =
+  process.env.EXPO_PUBLIC_SUPABASE_ANON_KEY ||
+  'sb_publishable_3oZ4P1PHCeuMsl3rHdmP5Q_jE4shWZ2';
 const LOCAL_DEVICE_ID_KEY = '@spatial_udp_local_device_id';
 export const PROFILE_MEDIA_BUCKET = 'profile-media';
 
@@ -59,6 +62,27 @@ export interface ProfileMediaRow {
   captured_lon: number | null;
   captured_alt: number | null;
   captured_floor: number | null;
+  created_at: string;
+}
+
+export interface ProfilePatrolRow {
+  id: string;
+  target_id: string;
+  owner_user_id: string;
+  callsign: string;
+  started_at: string;
+  ended_at: string;
+  duration_sec: number;
+  distance_m: number;
+  elevation_gain_m: number;
+  elevation_change_m: number;
+  min_alt_m: number | null;
+  max_alt_m: number | null;
+  point_count: number;
+  start_lat: number | null;
+  start_lon: number | null;
+  end_lat: number | null;
+  end_lon: number | null;
   created_at: string;
 }
 
@@ -240,6 +264,81 @@ export async function fetchAllProfileAvatars(): Promise<Record<string, string>> 
     if (row.avatar_url) avatars[row.target_id] = row.avatar_url;
   }
   return avatars;
+}
+
+export async function fetchActiveGpsProfiles(maxAgeMinutes = 120): Promise<GpsProfileRow[]> {
+  if (!supabase) return [];
+  const cutoff = new Date(Date.now() - maxAgeMinutes * 60 * 1000).toISOString();
+  const { data, error } = await supabase
+    .from('gps_profiles')
+    .select('*')
+    .not('last_lat', 'is', null)
+    .not('last_lon', 'is', null)
+    .gte('updated_at', cutoff)
+    .order('updated_at', { ascending: false })
+    .limit(50);
+  if (error || !data) return [];
+  return data as GpsProfileRow[];
+}
+
+export async function fetchProfilePatrols(targetId: string) {
+  if (!supabase) return { data: [] as ProfilePatrolRow[], error: 'Supabase not configured' };
+  const { data, error } = await supabase
+    .from('profile_patrols')
+    .select('*')
+    .eq('target_id', targetId)
+    .order('created_at', { ascending: false });
+  return { data: (data as ProfilePatrolRow[] | null) ?? [], error: error?.message ?? null };
+}
+
+export async function insertProfilePatrol(params: {
+  targetId: string;
+  ownerUserId: string;
+  callsign: string;
+  startedAt: string;
+  endedAt: string;
+  durationSec: number;
+  distanceM: number;
+  elevationGainM: number;
+  elevationChangeM: number;
+  minAltM: number | null;
+  maxAltM: number | null;
+  pointCount: number;
+  startLat: number | null;
+  startLon: number | null;
+  endLat: number | null;
+  endLon: number | null;
+}) {
+  if (!supabase) return { data: null, error: 'Supabase not configured' };
+  const { data, error } = await supabase
+    .from('profile_patrols')
+    .insert({
+      target_id: params.targetId,
+      owner_user_id: params.ownerUserId,
+      callsign: params.callsign,
+      started_at: params.startedAt,
+      ended_at: params.endedAt,
+      duration_sec: Math.max(0, Math.round(params.durationSec)),
+      distance_m: Number(params.distanceM.toFixed(2)),
+      elevation_gain_m: Number(params.elevationGainM.toFixed(2)),
+      elevation_change_m: Number(params.elevationChangeM.toFixed(2)),
+      min_alt_m: params.minAltM !== null ? Number(params.minAltM.toFixed(2)) : null,
+      max_alt_m: params.maxAltM !== null ? Number(params.maxAltM.toFixed(2)) : null,
+      point_count: params.pointCount,
+      start_lat: params.startLat,
+      start_lon: params.startLon,
+      end_lat: params.endLat,
+      end_lon: params.endLon,
+    })
+    .select()
+    .single();
+  return { data: (data as ProfilePatrolRow | null) ?? null, error: error?.message ?? null };
+}
+
+export async function deleteProfilePatrol(patrolId: string) {
+  if (!supabase) return { error: 'Supabase not configured' };
+  const { error } = await supabase.from('profile_patrols').delete().eq('id', patrolId);
+  return { error: error?.message ?? null };
 }
 
 export async function uploadProfileAvatar(params: {

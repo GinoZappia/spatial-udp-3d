@@ -161,6 +161,59 @@ create policy "Profile owners can delete their own media"
 alter publication supabase_realtime add table public.gps_profiles;
 alter publication supabase_realtime add table public.profile_media;
 
+-- ============================================================================
+-- Logged Movement & Elevation Patrols per GPS Profile
+-- ============================================================================
+create table if not exists public.profile_patrols (
+  id uuid primary key default gen_random_uuid(),
+  target_id text not null,
+  owner_user_id uuid not null references auth.users(id) on delete cascade,
+  callsign text not null default '',
+  started_at timestamptz not null,
+  ended_at timestamptz not null,
+  duration_sec integer not null default 0,
+  distance_m double precision not null default 0,
+  elevation_gain_m double precision not null default 0,
+  elevation_change_m double precision not null default 0,
+  min_alt_m double precision,
+  max_alt_m double precision,
+  point_count integer not null default 0,
+  start_lat double precision,
+  start_lon double precision,
+  end_lat double precision,
+  end_lon double precision,
+  created_at timestamptz not null default now()
+);
+
+create index if not exists idx_profile_patrols_target_time
+  on public.profile_patrols (target_id, created_at desc);
+
+create index if not exists idx_profile_patrols_owner
+  on public.profile_patrols (owner_user_id);
+
+grant select on public.profile_patrols to anon, authenticated;
+grant insert, update, delete on public.profile_patrols to authenticated;
+
+alter table public.profile_patrols enable row level security;
+
+create policy "Anyone can view GPS profile patrols"
+  on public.profile_patrols for select to anon, authenticated using (true);
+
+create policy "Profile owners can insert their own patrols"
+  on public.profile_patrols for insert to authenticated
+  with check ((select auth.uid()) = owner_user_id);
+
+create policy "Profile owners can update their own patrols"
+  on public.profile_patrols for update to authenticated
+  using ((select auth.uid()) = owner_user_id)
+  with check ((select auth.uid()) = owner_user_id);
+
+create policy "Profile owners can delete their own patrols"
+  on public.profile_patrols for delete to authenticated
+  using ((select auth.uid()) = owner_user_id);
+
+alter publication supabase_realtime add table public.profile_patrols;
+
 insert into storage.buckets (id, name, public, file_size_limit, allowed_mime_types)
 values (
   'profile-media',
